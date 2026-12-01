@@ -1,0 +1,53 @@
+{
+  "name": "gethired-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch --tsconfig tsconfig.json src/server.ts",
+    "dev:api": "tsx watch --tsconfig tsconfig.json src/server.ts",
+    "build": "node build.mjs",
+    "start": "node dist/server.js",
+    "test": "vitest run --pool=forks",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "db:generate": "drizzle-kit generate --config drizzle.config.ts",
+    "db:migrate": "tsx src/db/migrate.ts"
+  },
+  "dependencies": {
+    "@ai-sdk/google": "^4.0.126",
+    "@ai-sdk/groq": "^4.0.88",
+    "@ai-sdk/openai": "^4.0.123",
+    "@electric-sql/pglite": "^0.5.16",
+    "ai": "^7.0.181",
+    "bcryptjs": "^3.0.3",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.6",
+    "dotenv": "^17.4.2",
+    "drizzle-orm": "^0.45.2",
+    "express": "^5.2.1",
+    "express-rate-limit": "^8.7.0",
+    "helmet": "^8.3.0",
+    "jsonwebtoken": "^9.0.2",
+    "mammoth": "^1.13.0",
+    "multer": "^2.3.0",
+    "pdf-parse": "^2.4.5",
+    "pino": "^10.4.0",
+    "pino-http": "^11.0.0",
+    "postgres": "^3.4.9",
+    "zod": "^4.5.4"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/cookie-parser": "^1.4.10",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/multer": "^2.2.0",
+    "@types/node": "^20.19.43",
+    "drizzle-kit": "^0.31.11",
+    "esbuild": "^0.25.11",
+    "tsx": "^4.23.13",
+    "typescript": "^5.9.3",
+    "vitest": "^4.0.17"
+  }
+}

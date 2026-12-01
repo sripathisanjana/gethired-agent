@@ -1,0 +1,21 @@
+{
+  "name": "gethired-ai-resume-agent",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "npm --prefix gethired-web run dev",
+    "dev:web": "npm --prefix gethired-web run dev",
+    "dev:api": "npm --prefix gethired-api run dev",
+    "build": "npm --prefix gethired-api run build && npm --prefix gethired-web run build",
+    "build:api": "npm --prefix gethired-api run build",
+    "build:web": "npm --prefix gethired-web run build",
+    "test": "cd gethired-api && npm run test && cd ../gethired-web && npm run test",
+    "test:api": "cd gethired-api && npm run test",
+    "test:web": "cd gethired-web && npm run test",
+    "typecheck": "npm --prefix gethired-api run typecheck && npm --prefix gethired-web run typecheck",
+    "typecheck:api": "npm --prefix gethired-api run typecheck",
+    "typecheck:web": "npm --prefix gethired-web run typecheck",
+    "db:generate": "npm --prefix gethired-api run db:generate",
+    "db:migrate": "npm --prefix gethired-api run db:migrate"
+  }
+}
