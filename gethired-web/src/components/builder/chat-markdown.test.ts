@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseMarkdownBlocks, sanitizeBrTags, tokenizeInline } from "./chat-markdown";
+import { normalizeTablesToLists, parseMarkdownBlocks, sanitizeBrTags, tokenizeInline } from "./chat-markdown";
 
 describe("chat-markdown parser", () => {
   it("parses headings, lists, rules, and tables cleanly without leaving raw HTML <br> tags", () => {
@@ -59,5 +59,14 @@ describe("chat-markdown parser", () => {
       },
       { type: "text", value: ". Avoid bad." },
     ]);
+  });
+
+  it("converts inline squashed and multi-line job pipe tables into numbered lists", () => {
+    const squashed =
+      "| Title | Company | City | Link | |---|---|---|----| | Full-Stack Engineer | **Infosys** | Bangalore | [View Job](https://example.com/1) | | Backend Developer | **Zoho** | Chennai | [View Job](https://example.com/2) |";
+    const listOut = normalizeTablesToLists(squashed);
+    expect(listOut).toContain("1. **Full-Stack Engineer** — **Infosys** · Bangalore · [View Job](https://example.com/1)");
+    expect(listOut).toContain("2. **Backend Developer** — **Zoho** · Chennai · [View Job](https://example.com/2)");
+    expect(listOut).not.toContain("|---|");
   });
 });

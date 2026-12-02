@@ -1,3 +1,5 @@
+import { DEFAULT_SECTION_TITLES } from "@/types/resume";
+
 const FIELD_LABELS: Record<string, string> = {
   fullName: "Full Name",
   jobTitle: "Job Title",
@@ -42,7 +44,149 @@ const FIELD_LABELS: Record<string, string> = {
   margin: "Page Margin",
   summary: "Summary",
   interests: "Interests",
+  sectionOrder: "Section Order",
+  addBullets: "Added Bullets",
+  appendBullets: "Added Bullets",
+  newBullet: "New Bullet",
+  removeBullets: "Removed Bullets",
+  addItems: "Added Items",
+  removeItems: "Removed Items",
+  addDetails: "Added Details",
 };
+
+function formatSectionOrderList(value: unknown): string {
+  if (!Array.isArray(value)) return truncateCompact(formatProposalPreviewValue(value), 120);
+  const labels = value
+    .map((id) => String(id).trim())
+    .filter((id) => id && id !== "personal")
+    .map((id) => DEFAULT_SECTION_TITLES[id] || (/^custom[-_]\d+$/i.test(id) ? "Custom Section" : humanizeKey(id)));
+  return labels.length > 0 ? labels.join(" → ") : "— (Default)";
+}
+
+function extractCustomSectionTitle(value: unknown): string | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const title = (value as Record<string, unknown>).title;
+  return typeof title === "string" && title.trim() ? title.trim() : null;
+}
+
+export function formatProposalSectionLabel(proposal: {
+  section: string;
+  existingContent?: unknown;
+  proposedContent?: unknown;
+  explanation?: string;
+}): string {
+  if (proposal.section === "customSections") {
+    const existingTitle = extractCustomSectionTitle(proposal.existingContent);
+    if (existingTitle) return existingTitle;
+    const proposedTitle = extractCustomSectionTitle(proposal.proposedContent);
+    if (proposedTitle) return proposedTitle;
+
+    if (Array.isArray(proposal.existingContent) && Array.isArray(proposal.proposedContent)) {
+      const prevIds = new Set(
+        proposal.existingContent
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+          .map((x) => String(x.id || x.title || ""))
+      );
+      const added = proposal.proposedContent.find(
+        (x): x is Record<string, unknown> =>
+          Boolean(x && typeof x === "object") && !prevIds.has(String((x as Record<string, unknown>).id || (x as Record<string, unknown>).title || ""))
+      );
+      const addedTitle = added && typeof added.title === "string" ? added.title.trim() : "";
+      if (addedTitle) return addedTitle;
+
+      const nextIds = new Set(
+        proposal.proposedContent
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+          .map((x) => String(x.id || x.title || ""))
+      );
+      const removed = proposal.existingContent.find(
+        (x): x is Record<string, unknown> =>
+          Boolean(x && typeof x === "object") && !nextIds.has(String((x as Record<string, unknown>).id || (x as Record<string, unknown>).title || ""))
+      );
+      const removedTitle = removed && typeof removed.title === "string" ? removed.title.trim() : "";
+      if (removedTitle) return removedTitle;
+
+      if (proposal.existingContent.length === 1) {
+        const onlyPrev = extractCustomSectionTitle(proposal.existingContent[0]);
+        if (onlyPrev) return onlyPrev;
+      }
+      if (proposal.proposedContent.length === 1) {
+        const onlyNext = extractCustomSectionTitle(proposal.proposedContent[0]);
+        if (onlyNext) return onlyNext;
+      }
+    }
+
+    const quotedMatch = proposal.explanation?.match(/["']([^"'\n]{2,60})["']\s+section/i);
+    if (quotedMatch?.[1]?.trim()) return quotedMatch[1].trim();
+    return "Custom Section";
+  }
+
+  if (proposal.section === "template") return "Resume Template";
+  if (proposal.section === "sectionOrder") return "Section Order";
+  if (proposal.section === "theme") return "Theme Styling";
+  return DEFAULT_SECTION_TITLES[proposal.section] || humanizeKey(proposal.section);
+}
+
+export function formatProposalBoxContent(
+  proposal: {
+    section: string;
+    operation: string;
+    existingContent: unknown;
+    proposedContent: unknown;
+    explanation?: string;
+  },
+  side: "before" | "after"
+): string {
+  const sec = (proposal.section || "").toLowerCase();
+  const op = (proposal.operation || "").toLowerCase();
+  const rawValue = side === "before" ? proposal.existingContent : proposal.proposedContent;
+
+  if (sec === "sectionorder") {
+    const isVisibilityChange = /\b(hid|shown|hidden)\b/i.test(proposal.explanation || "");
+    if (isVisibilityChange) {
+      const hiddenList = Array.isArray(rawValue) ? rawValue.map((x) => String(x).trim()).filter(Boolean) : [];
+      if (hiddenList.length === 0) return "All sections visible";
+      const labels = hiddenList.map(
+        (id) => DEFAULT_SECTION_TITLES[id] || (/^custom[-_]\d+$/i.test(id) ? "Custom Section" : humanizeKey(id))
+      );
+      return `Hidden sections:\n${labels.map((l) => `• ${l}`).join("\n")}`;
+    }
+
+    const orderArr = Array.isArray(rawValue) ? rawValue : asPlainRecord(rawValue)?.sectionOrder;
+    if (Array.isArray(orderArr)) {
+      const labels = orderArr
+        .map((id) => String(id).trim())
+        .filter((id) => id && id !== "personal")
+        .map((id) => DEFAULT_SECTION_TITLES[id] || (/^custom[-_]\d+$/i.test(id) ? "Custom Section" : humanizeKey(id)));
+      return labels.length > 0 ? labels.map((l, idx) => `${idx + 1}. ${l}`).join("\n") : "— (Default order)";
+    }
+  }
+
+  const isEmptyAfter =
+    rawValue === null ||
+    rawValue === undefined ||
+    rawValue === "" ||
+    (Array.isArray(rawValue) && rawValue.length === 0);
+
+  if (side === "after" && op === "remove" && isEmptyAfter) {
+    const isWholeRemoval =
+      (sec === "customsections" && !Array.isArray(proposal.existingContent)) ||
+      sec === "summary" ||
+      sec === "interests" ||
+      (Array.isArray(proposal.existingContent) &&
+        proposal.existingContent.length > 0 &&
+        Array.isArray(proposal.proposedContent) &&
+        proposal.proposedContent.length === 0) ||
+      /\b(?:removed|deleted)\s+(?:the\s+)?["']?[^"'\n]+["']?\s+section\b|\bwhole\s+section\b/i.test(
+        proposal.explanation || ""
+      );
+    if (isWholeRemoval) {
+      return "— (Section removed)";
+    }
+  }
+
+  return formatProposalPreviewValue(rawValue);
+}
 
 function humanizeKey(key: string): string {
   if (FIELD_LABELS[key]) return FIELD_LABELS[key];
@@ -296,6 +440,20 @@ export function describeProposalChanges(proposal: {
     }
   }
 
+  if (sec === "sectionorder") {
+    const nextArr = Array.isArray(proposal.proposedContent)
+      ? proposal.proposedContent
+      : asPlainRecord(proposal.proposedContent)?.sectionOrder;
+    return [
+      {
+        label: "Section Order",
+        kind: "updated",
+        before: formatSectionOrderList(proposal.existingContent),
+        after: formatSectionOrderList(nextArr),
+      },
+    ];
+  }
+
   if (sec === "skills") {
     const prevSkills = extractFlatSkillStrings(proposal.existingContent);
     const nextSkills = extractFlatSkillStrings(proposal.proposedContent);
@@ -345,6 +503,28 @@ export function describeProposalChanges(proposal: {
         kind: op === "remove" ? "removed" : op === "add" ? "added" : "updated",
         before: before !== "— (Empty)" ? before : undefined,
         after: after !== "— (Empty)" ? after : undefined,
+      },
+    ];
+  }
+
+  // Whole-section removal (e.g. removing Certifications, Projects, Interests, or a custom section)
+  if (
+    op === "remove" &&
+    (proposal.proposedContent === null ||
+      (Array.isArray(proposal.proposedContent) &&
+        proposal.proposedContent.length === 0 &&
+        Array.isArray(proposal.existingContent)))
+  ) {
+    const count = Array.isArray(proposal.existingContent) ? proposal.existingContent.length : 1;
+    const prevSummary =
+      proposal.existingContent && !Array.isArray(proposal.existingContent)
+        ? truncateCompact(formatProposalPreviewValue(proposal.existingContent), 100)
+        : `${humanizeKey(sec)} (${count} ${count === 1 ? "entry" : "entries"})`;
+    return [
+      {
+        label: "Removed Section",
+        kind: "removed",
+        before: prevSummary,
       },
     ];
   }
@@ -409,14 +589,82 @@ export function describeProposalChanges(proposal: {
     if (items.length > 0) return items;
   }
 
+  // Single-item updates (e.g. adding/removing bullets or details under one role/project/custom section)
+  const prevObj = asPlainRecord(proposal.existingContent);
+  const nextObj = asPlainRecord(proposal.proposedContent);
+  if (prevObj && nextObj) {
+    const diffs: ProposalChangeItem[] = [];
+    const prevList = Array.isArray(prevObj.bullets)
+      ? prevObj.bullets.map(String)
+      : Array.isArray(prevObj.items)
+        ? prevObj.items.map(String)
+        : null;
+    const nextList = Array.isArray(nextObj.bullets)
+      ? nextObj.bullets.map(String)
+      : Array.isArray(nextObj.items)
+        ? nextObj.items.map(String)
+        : null;
+
+    if (prevList && nextList) {
+      const prevSet = new Set(prevList.map((b) => b.trim().toLowerCase()));
+      const nextSet = new Set(nextList.map((b) => b.trim().toLowerCase()));
+      for (const b of nextList) {
+        if (!prevSet.has(b.trim().toLowerCase())) {
+          diffs.push({ label: "Added Bullet", kind: "added", after: truncateCompact(b, 110) });
+        }
+      }
+      for (const b of prevList) {
+        if (!nextSet.has(b.trim().toLowerCase())) {
+          diffs.push({ label: "Removed Bullet", kind: "removed", before: truncateCompact(b, 110) });
+        }
+      }
+    }
+
+    for (const k of new Set([...Object.keys(prevObj), ...Object.keys(nextObj)])) {
+      if (k === "id" || k === "bullets" || k === "items" || k === "description") continue;
+      if (JSON.stringify(prevObj[k]) === JSON.stringify(nextObj[k])) continue;
+      if (prevObj[k] === undefined && nextObj[k] === undefined) continue;
+      diffs.push({
+        label: humanizeKey(k),
+        kind: prevObj[k] === undefined || prevObj[k] === "" ? "added" : "updated",
+        before: prevObj[k] !== undefined && prevObj[k] !== "" ? formatScalarDiffValue(prevObj[k]) : undefined,
+        after: formatScalarDiffValue(nextObj[k]),
+      });
+    }
+    if (diffs.length > 0) return diffs;
+  }
+
+  const secLabel = formatProposalSectionLabel(proposal);
+
+  if (op === "remove" && prevObj && !nextObj) {
+    return [
+      {
+        label: `Removed Section (${secLabel})`,
+        kind: "removed",
+        before: truncateCompact(formatProposalPreviewValue(prevObj), 110),
+      },
+    ];
+  }
+
   return [
     {
-      label: humanizeKey(sec),
+      label: secLabel,
       kind: op === "remove" ? "removed" : op === "add" ? "added" : "updated",
-      after: truncateCompact(
-        proposal.explanation?.trim() || formatProposalPreviewValue(proposal.proposedContent),
-        110
-      ),
+      ...(op === "remove"
+        ? {
+            before: truncateCompact(
+              typeof proposal.existingContent === "string"
+                ? proposal.existingContent
+                : formatProposalPreviewValue(proposal.existingContent) || proposal.explanation || "",
+              110
+            ),
+          }
+        : {
+            after: truncateCompact(
+              proposal.explanation?.trim() || formatProposalPreviewValue(proposal.proposedContent),
+              110
+            ),
+          }),
     },
   ];
 }

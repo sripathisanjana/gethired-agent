@@ -37,16 +37,21 @@ function formatRange(start?: string, end?: string, isCurrent?: boolean): string 
   return s || e || "";
 }
 
+function isInternshipEntry(item: { employmentType?: string; jobTitle?: string }): boolean {
+  const emp = String(item.employmentType || "").trim();
+  if (/^intern/i.test(emp)) return true;
+  if (/full[-\s]?time|part[-\s]?time|contract|freelance|permanent|regular/i.test(emp)) {
+    return false;
+  }
+  return /intern/i.test(String(item.jobTitle || ""));
+}
+
 function getWorkItems(resume: BuilderResume) {
-  return resume.experience.filter(
-    (item) => !/intern/i.test(`${item.employmentType || ""} ${item.jobTitle || ""}`)
-  );
+  return resume.experience.filter((item) => !isInternshipEntry(item));
 }
 
 function getInternshipItems(resume: BuilderResume) {
-  return resume.experience.filter((item) =>
-    /intern/i.test(`${item.employmentType || ""} ${item.jobTitle || ""}`)
-  );
+  return resume.experience.filter((item) => isInternshipEntry(item));
 }
 
 function findNamedCustomSection(resume: BuilderResume, key: string) {

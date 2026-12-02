@@ -36,13 +36,21 @@ import {
   type AiJobSuggestions,
   type AiNavigationAction,
   type AiProposal,
+  type BuilderResume,
   type JdTailorAnalysis,
 } from "@/types/resume";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { JobSearchCard } from "./JobSearchCard";
 import { ProposalPreviewCard } from "./ProposalPreviewCard";
 import { RoleOpeningsCard } from "./RoleOpeningsCard";
-import { describeProposalChanges } from "./proposal-format";
+import { describeProposalChanges, formatProposalSectionLabel } from "./proposal-format";
+import {
+  formatChatDateBadge,
+  formatMessageTime,
+  getLocalDayKey,
+  getTypingSuggestions,
+  type TypingSuggestion,
+} from "./chat-suggestions";
 
 const TOOL_ACTIVITY_LABELS: Record<string, string> = {
   get_resume: "Reading full resume",
@@ -51,6 +59,8 @@ const TOOL_ACTIVITY_LABELS: Record<string, string> = {
   open_profile_link: "Opening profile link",
   suggest_roles_and_openings: "Finding matching roles & job openings",
   search_jobs: "Searching live job openings",
+  move_resume_content: "Moving content between sections",
+  manage_resume_section: "Adding or removing section",
   create_edit_proposal: "Staging edit proposal",
   get_pending_proposals: "Checking pending proposals",
   decline_edit_proposal: "Declining proposal",
@@ -77,6 +87,7 @@ function formatToolActivity(toolName: string): string {
 interface AiAssistantPanelProps {
   resumeId: string;
   resumeTitle: string;
+  resume?: BuilderResume;
   initialPrompt?: string;
   proposals: AiProposal[];
   onProposalsChange: React.Dispatch<React.SetStateAction<AiProposal[]>>;
@@ -87,13 +98,13 @@ interface AiAssistantPanelProps {
 }
 
 const SUGGESTED_PROMPTS = [
-  "Show me Python developer jobs",
+  "Show me Python developer jobs in Hyderabad",
   "Suggest roles & job openings for my resume",
   "What is my basic ATS score?",
   "Do you think I'll get jobs with this resume?",
   "Make my resume ATS-friendly",
+  "Move Projects above Work Experience",
   "Improve my professional summary",
-  "Improve my work experience descriptions",
   "Add Python and TypeScript to my skills",
   "Take me to my LinkedIn profile",
   "Change heading color to navy",
@@ -102,6 +113,7 @@ const SUGGESTED_PROMPTS = [
 export function AiAssistantPanel({
   resumeId,
   resumeTitle,
+  resume,
   initialPrompt,
   proposals,
   onProposalsChange,
@@ -127,6 +139,8 @@ export function AiAssistantPanel({
   const [applyingAll, setApplyingAll] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [input, setInput] = useState("");
+  const [suggestionsDismissed, setSuggestionsDismissed] = useState(false);
+  const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(0);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
   // JD Tailoring state
@@ -139,7 +153,31 @@ export function AiAssistantPanel({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const jdFileRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const sendingRef = useRef(false);
   const initialPromptSentRef = useRef(false);
+
+  const typingSuggestions = useMemo(
+    () => (suggestionsDismissed || isStreaming ? [] : getTypingSuggestions(input, resume)),
+    [input, resume, suggestionsDismissed, isStreaming]
+  );
+
+  const applyTypingSuggestion = (suggestion: TypingSuggestion, sendImmediately = false) => {
+    setSuggestionsDismissed(true);
+    setActiveSuggestionIdx(0);
+    if (sendImmediately && suggestion.mode === "complete") {
+      void sendMessage(suggestion.text);
+      return;
+    }
+    setInput(suggestion.text);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        const len = suggestion.text.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+  };
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -242,9 +280,12 @@ export function AiAssistantPanel({
 
   const sendMessage = async (promptText: string, attachedJd?: string) => {
     const trimmed = promptText.trim();
-    if (!trimmed || isStreaming) return;
+    if (!trimmed || isStreaming || sendingRef.current) return;
+    sendingRef.current = true;
 
     setErrorBanner(null);
+    setSuggestionsDismissed(true);
+    setActiveSuggestionIdx(0);
     setActiveTab("chat");
     const optimisticUser: AiChatMessage = {
       id: `tmp-user-${Date.now()}`,
@@ -264,6 +305,7 @@ export function AiAssistantPanel({
     abortRef.current = controller;
 
     let accumulated = "";
+    let receivedDone = false;
     const stagedIds: string[] = [];
     const turnActions: AiNavigationAction[] = [];
     const launchedUrls = new Set<string>();
@@ -365,6 +407,7 @@ export function AiAssistantPanel({
             });
           },
           onDone: (doneData) => {
+            receivedDone = true;
             if (Array.isArray(doneData.actions)) {
               for (const act of doneData.actions) {
                 handleNavigationAction(act);
@@ -380,7 +423,7 @@ export function AiAssistantPanel({
               actions: turnActions.length > 0 ? turnActions : doneData.actions,
               ...(resolvedSuggestions ? { jobSuggestions: resolvedSuggestions } : {}),
               ...(resolvedJobSearch ? { jobSearch: resolvedJobSearch } : {}),
-              createdAt: new Date().toISOString(),
+              createdAt: doneData.createdAt || new Date().toISOString(),
             };
             setMessages((prev) => [...prev, assistantMsg]);
             setStreamingText("");
@@ -394,13 +437,37 @@ export function AiAssistantPanel({
         },
         controller.signal
       );
+      if (!receivedDone && accumulated) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `assistant-${Date.now()}`,
+            role: "assistant",
+            content: accumulated,
+            proposalIds: stagedIds,
+            actions: turnActions,
+            ...(turnJobSuggestions ? { jobSuggestions: turnJobSuggestions } : {}),
+            ...(turnJobSearch ? { jobSearch: turnJobSearch } : {}),
+            createdAt: new Date().toISOString(),
+          },
+        ]);
+        setStreamingText("");
+      } else if (!receivedDone && !accumulated) {
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticUser.id));
+        setInput((cur) => (cur.trim() ? cur : trimmed));
+      }
     } catch (err) {
+      if (!receivedDone && !accumulated) {
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticUser.id));
+        setInput((cur) => (cur.trim() ? cur : trimmed));
+      }
       if ((err as Error)?.name !== "AbortError") {
         const msg = err instanceof ApiError ? err.message : "Failed to reach Rimo (AI Resume Assistant).";
         setErrorBanner(msg);
         toast.error(msg);
       }
     } finally {
+      sendingRef.current = false;
       setIsStreaming(false);
       abortRef.current = null;
     }
@@ -624,34 +691,53 @@ export function AiAssistantPanel({
               </div>
             )}
 
-            {messages.map((m) => {
+            {messages.map((m, idx) => {
               const linkedProposals = (m.proposalIds || [])
                 .map((pid) => proposalById.get(pid))
                 .filter(Boolean) as AiProposal[];
+              const currentDayKey = getLocalDayKey(m.createdAt);
+              const prevDayKey = idx > 0 ? getLocalDayKey(messages[idx - 1]?.createdAt) : null;
+              const showDateDivider = idx === 0 || currentDayKey !== prevDayKey;
+              const timeLabel = formatMessageTime(m.createdAt);
+
               return (
-                <div
-                  key={m.id}
-                  className={`flex items-start gap-3 ${m.role === "user" ? "flex-row-reverse" : ""}`}
-                >
+                <React.Fragment key={m.id}>
+                  {showDateDivider && (
+                    <div className="my-2 flex items-center gap-3">
+                      <div className="h-px flex-1 bg-slate-200" />
+                      <span className="rounded-full border border-slate-200 bg-slate-50 px-3 py-0.5 text-[11px] font-semibold text-slate-600 shadow-2xs">
+                        {formatChatDateBadge(m.createdAt)}
+                      </span>
+                      <div className="h-px flex-1 bg-slate-200" />
+                    </div>
+                  )}
                   <div
-                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
-                      m.role === "user"
-                        ? "bg-slate-900 text-white"
-                        : "bg-sky-100 text-sky-700"
-                    }`}
+                    className={`flex items-start gap-3 ${m.role === "user" ? "flex-row-reverse" : ""}`}
                   >
-                    {m.role === "user" ? <User className="h-4 w-4" /> : <Bot className="h-4 w-4" />}
-                  </div>
-                  <div className={`min-w-0 ${m.role === "user" ? "max-w-[90%] text-right" : "flex-1"}`}>
                     <div
-                      className={`inline-block rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed text-left ${
+                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
                         m.role === "user"
-                          ? "whitespace-pre-wrap rounded-tr-xs bg-sky-600 text-white shadow-2xs"
-                          : "w-full rounded-tl-xs border border-slate-200 bg-white text-slate-800 shadow-2xs"
+                          ? "bg-slate-900 text-white"
+                          : "bg-sky-100 text-sky-700"
                       }`}
                     >
-                      {m.role === "user" ? m.content : <ChatMarkdown content={m.content} />}
+                      {m.role === "user" ? <User className="h-4 w-4" /> : <Bot className="h-4 w-4" />}
                     </div>
+                    <div className={`min-w-0 ${m.role === "user" ? "max-w-[90%] text-right" : "flex-1"}`}>
+                      <div
+                        className={`inline-block rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed text-left ${
+                          m.role === "user"
+                            ? "whitespace-pre-wrap rounded-tr-xs bg-sky-600 text-white shadow-2xs"
+                            : "w-full rounded-tl-xs border border-slate-200 bg-white text-slate-800 shadow-2xs"
+                        }`}
+                      >
+                        {m.role === "user" ? m.content : <ChatMarkdown content={m.content} />}
+                      </div>
+                      {timeLabel && (
+                        <div className={`mt-1 text-[10px] text-slate-400 ${m.role === "user" ? "pr-1" : "pl-1"}`}>
+                          {timeLabel}
+                        </div>
+                      )}
                     {m.role === "assistant" && m.actions && m.actions.length > 0 && (
                       <div className="mt-2 flex flex-wrap gap-2">
                         {m.actions.map((action, aIdx) => (
@@ -690,10 +776,21 @@ export function AiAssistantPanel({
                         onReject={onRejectProposal}
                       />
                     ))}
+                    </div>
                   </div>
-                </div>
+                </React.Fragment>
               );
             })}
+
+            {messages.length > 0 && !isStreaming && getLocalDayKey(messages[messages.length - 1]?.createdAt) !== getLocalDayKey() && (
+              <div className="my-2 flex items-center gap-3">
+                <div className="h-px flex-1 bg-slate-200" />
+                <span className="rounded-full border border-sky-200 bg-sky-50 px-3 py-0.5 text-[11px] font-semibold text-sky-700 shadow-2xs">
+                  {formatChatDateBadge()}
+                </span>
+                <div className="h-px flex-1 bg-slate-200" />
+              </div>
+            )}
 
             {isStreaming && (
               <div className="flex items-start gap-3">
@@ -768,9 +865,7 @@ export function AiAssistantPanel({
                   .slice()
                   .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
                   .map((prop, idx) => {
-                    const secTitle =
-                      DEFAULT_SECTION_TITLES[prop.section] ||
-                      (prop.section === "template" ? "Template" : prop.section);
+                    const secTitle = formatProposalSectionLabel(prop);
                     const diffs = describeProposalChanges(prop);
                     return (
                       <li
@@ -842,19 +937,93 @@ export function AiAssistantPanel({
             }}
             className="border-t border-slate-200 bg-slate-50/70 p-3.5"
           >
+            {typingSuggestions.length > 0 && (
+              <div className="mb-2.5 overflow-hidden rounded-xl border border-sky-200 bg-white shadow-sm">
+                <div className="flex items-center justify-between border-b border-slate-100 bg-sky-50/70 px-3 py-1.5 text-[10.5px] font-semibold text-slate-600">
+                  <span className="inline-flex items-center gap-1 text-sky-800">
+                    <Sparkles className="h-3 w-3 text-sky-600" />
+                    Suggestions while typing
+                  </span>
+                  <span className="text-slate-400">Tab to fill · ↑↓ select</span>
+                </div>
+                <ul className="divide-y divide-slate-100">
+                  {typingSuggestions.map((sug, sIdx) => {
+                    const isActive = sIdx === activeSuggestionIdx;
+                    return (
+                      <li
+                        key={sug.id}
+                        className={`flex items-center justify-between gap-2 px-3 py-1.5 text-xs transition ${
+                          isActive ? "bg-sky-50" : "hover:bg-slate-50"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onMouseEnter={() => setActiveSuggestionIdx(sIdx)}
+                          onClick={() => applyTypingSuggestion(sug, false)}
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                        >
+                          <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                            {sug.category}
+                          </span>
+                          <span className="truncate font-medium text-slate-800">{sug.text}</span>
+                        </button>
+                        {sug.mode === "complete" && (
+                          <button
+                            type="button"
+                            onClick={() => applyTypingSuggestion(sug, true)}
+                            title="Send this suggestion"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700 hover:bg-sky-100"
+                          >
+                            <Send className="h-2.5 w-2.5" />
+                            Ask
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
             <div className="rounded-2xl border border-slate-300 bg-white p-3 shadow-xs transition focus-within:border-sky-500 focus-within:ring-2 focus-within:ring-sky-500/20">
               <textarea
                 ref={textareaRef}
                 rows={3}
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  setSuggestionsDismissed(false);
+                  setActiveSuggestionIdx(0);
+                }}
                 onKeyDown={(e) => {
+                  if (typingSuggestions.length > 0) {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setActiveSuggestionIdx((idx) => (idx + 1) % typingSuggestions.length);
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setActiveSuggestionIdx((idx) => (idx - 1 + typingSuggestions.length) % typingSuggestions.length);
+                      return;
+                    }
+                    if (e.key === "Tab") {
+                      e.preventDefault();
+                      const chosen = typingSuggestions[activeSuggestionIdx] || typingSuggestions[0];
+                      if (chosen) applyTypingSuggestion(chosen, false);
+                      return;
+                    }
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setSuggestionsDismissed(true);
+                      return;
+                    }
+                  }
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     void sendMessage(input);
                   }
                 }}
-                placeholder="Ask Rimo to edit skills, summary, experience, projects, or open LinkedIn/GitHub..."
+                placeholder="Ask Rimo to edit skills, summary, experience, move sections, or find India jobs..."
                 className="min-h-[96px] max-h-[220px] w-full resize-none bg-transparent text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:outline-none"
               />
               <div className="mt-2 flex items-center justify-between gap-2 border-t border-slate-100 pt-2">
@@ -1049,7 +1218,13 @@ export function AiAssistantPanel({
                   .map((prop, idx) => {
                     const secTitle =
                       DEFAULT_SECTION_TITLES[prop.section] ||
-                      (prop.section === "template" ? "Template" : prop.section);
+                      (prop.section === "template"
+                        ? "Template"
+                        : prop.section === "sectionOrder"
+                          ? "Section Order"
+                          : prop.section === "theme"
+                            ? "Theme Styling"
+                            : prop.section);
                     const firstDiff = describeProposalChanges(prop)[0];
                     return (
                       <li key={prop.proposalId}>

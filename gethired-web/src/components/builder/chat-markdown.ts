@@ -17,6 +17,89 @@ export function sanitizeBrTags(text: string): string {
   return text.replace(/<br\s*\/?>/gi, "\n").trim();
 }
 
+function formatPipeRowCells(cells: string[]): string {
+  const cleaned = cells.map((c) => c.trim()).filter(Boolean);
+  if (cleaned.length === 0) return "";
+  const first = cleaned[0].replace(/^\*\*|\*\*$/g, "");
+  const rest = cleaned.slice(1);
+  return rest.length > 0 ? `**${first}** — ${rest.join(" · ")}` : cleaned[0];
+}
+
+// Converts Markdown pipe tables (including squashed inline tables) into clean vertical numbered lists
+export function normalizeTablesToLists(markdown: string): string {
+  // Handle single-line squashed pipe tables: `| H1 | H2 | |---|---| | V1 | V2 |`
+  const expandedInline = markdown.replace(
+    /(\|[^\n|]+(?:\|[^\n|]+)+\|)\s*(\|[\s:-]+(?:\|[\s:-]+)+\|)\s*((?:\|[^\n]+\|(?:\s*\|[^\n]+\|)*))/g,
+    (_full, header, _sep, body) => {
+      const colCount = String(header)
+        .trim()
+        .replace(/^\||\|$/g, "")
+        .split("|").length;
+      const splitRows = String(body)
+        .split(/\|\s*\n\s*\||\|\s+\|/)
+        .map((r) => r.replace(/^\||\|$/g, "").trim())
+        .filter(Boolean);
+      const rawRowCells =
+        splitRows.length > 1 || splitRows[0]?.split("|").length === colCount
+          ? splitRows.map((r) => r.split("|"))
+          : (() => {
+              const allCells = String(body)
+                .replace(/^\||\|$/g, "")
+                .split("|")
+                .map((c) => c.trim())
+                .filter(Boolean);
+              const chunks: string[][] = [];
+              for (let c = 0; c < allCells.length; c += Math.max(1, colCount)) {
+                chunks.push(allCells.slice(c, c + colCount));
+              }
+              return chunks;
+            })();
+      const items = rawRowCells
+        .map((cells, idx) => {
+          const formatted = formatPipeRowCells(cells);
+          return formatted ? `${idx + 1}. ${formatted}` : "";
+        })
+        .filter(Boolean);
+      return items.length > 0 ? `\n\n${items.join("\n")}\n\n` : _full;
+    }
+  );
+
+  // Also convert multi-line Markdown tables cleanly to numbered lists
+  const lines = expandedInline.split(/\r?\n/);
+  const out: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const next = lines[i + 1] ?? "";
+    const isTableStart =
+      line.trim().startsWith("|") &&
+      line.trim().endsWith("|") &&
+      /^\s*\|(?:\s*:?-+:?\s*\|)+\s*$/.test(next);
+
+    if (isTableStart) {
+      i += 2;
+      let itemIndex = 1;
+      while (i < lines.length && lines[i].trim().startsWith("|")) {
+        const rawCells = lines[i].trim().replace(/^\||\|$/g, "").split("|");
+        const formatted = formatPipeRowCells(rawCells);
+        if (formatted) {
+          out.push(`${itemIndex}. ${formatted}`);
+          itemIndex += 1;
+        }
+        i += 1;
+      }
+      out.push("");
+      continue;
+    }
+
+    out.push(line);
+    i += 1;
+  }
+
+  return out.join("\n");
+}
+
 export function sanitizeSafeHttpUrl(rawHref: string): string | null {
   try {
     const parsed = new URL(rawHref.trim());

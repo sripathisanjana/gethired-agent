@@ -15,6 +15,23 @@ import {
 } from "@/db/schema";
 import { inferSkillCategoryFromName, normalizeSkillCategory } from "@/types/canonical-resume";
 
+/**
+ * Classifies whether an experience entry belongs in Internships vs Work Experience.
+ * Explicit employmentType overrides jobTitle keywords so moving items between
+ * Internships and Work Experience stays sticky even when titles contain "Intern".
+ */
+export function isInternshipEntry(entry: {
+  employmentType?: string | null;
+  jobTitle?: string | null;
+}): boolean {
+  const emp = String(entry.employmentType || "").trim();
+  if (/^intern/i.test(emp)) return true;
+  if (/full[-\s]?time|part[-\s]?time|contract|freelance|permanent|regular/i.test(emp)) {
+    return false;
+  }
+  return /intern/i.test(String(entry.jobTitle || ""));
+}
+
 export interface BuilderResumePayload {
   id: string;
   atsScore: number | null;
@@ -277,7 +294,7 @@ export function snapshotToBuilderResume(snapshot: ResumeSnapshot): BuilderResume
   }));
 
   const storedOrder = Array.isArray(r.sectionOrder) && (r.sectionOrder as string[]).length > 0
-    ? (r.sectionOrder as string[])
+    ? [...(r.sectionOrder as string[])]
     : [...DEFAULT_SECTION_ORDER];
 
   // Ensure sections with content are included in sectionOrder if not already present
@@ -290,7 +307,7 @@ export function snapshotToBuilderResume(snapshot: ResumeSnapshot): BuilderResume
   };
   ensureInOrder(
     "internships",
-    snapshot.experiences.some((e) => /intern/i.test(`${e.employmentType || ""} ${e.jobTitle}`))
+    snapshot.experiences.some((e) => isInternshipEntry(e))
   );
   ensureInOrder("certifications", snapshot.certifications.length > 0);
   ensureInOrder("achievements", snapshot.achievements.length > 0);
@@ -363,7 +380,7 @@ export function snapshotToBuilderResume(snapshot: ResumeSnapshot): BuilderResume
         startDate: formatDateIso(e.startDate),
         endDate: e.currentlyWorking ? "Present" : formatDateIso(e.endDate),
         isCurrent: Boolean(e.currentlyWorking),
-        employmentType: e.employmentType || (/intern/i.test(e.jobTitle) ? "Internship" : "Full-time"),
+        employmentType: e.employmentType || (isInternshipEntry(e) ? "Internship" : "Full-time"),
         description: e.description || "",
         bullets,
       };

@@ -63,7 +63,7 @@ If an AI model is temporarily busy or reaches a short per-minute limit before re
 
 ### Stage 4 — You Review & Approve Exact Changes
 Nothing touches your saved resume until **you** approve it:
-1. Every suggestion card shows a clear **Exact Changes** summary (what was added, removed, or changed from **Before → After**) alongside the full Original vs. Proposed comparison.
+1. Every suggestion card shows a clear **Exact Changes** summary (what was added, removed, or changed from **Before → After**) alongside side-by-side **Original Content** and **Changed Content** panels, each tagged with the exact target section name (for example `Work Experience`, `Projects`, `Hackathons`, or `Section Order`).
 2. If Rimo prepares multiple updates at once (such as updating your Summary, Skills, and Experience together), you see a clear **numbered checklist** of every exact change right next to the **Accept All** button—or you can **Accept** / **Decline** items individually.
 3. If you manually edited your resume while a suggestion was waiting, Rimo warns you about the conflict instead of accidentally overwriting your newer work.
 4. Once you click **Accept**, the system automatically saves a restore point in **Versions**, applies the change, and updates your **Live A4 PDF Preview** immediately.
@@ -78,8 +78,8 @@ Nothing touches your saved resume until **you** approve it:
 | **Resume & Job Q&A** | Evaluates strengths, weaknesses, and job readiness using your real resume. | No |
 | **Baseline ATS Score** | Scores your resume from `0–100` across 8 experience-weighted sections (`Contact`, `Summary`, `Education`, `Skills`, `Projects`, `Internship`, `Work`, `Certificates`) without needing a job description. | No |
 | **Job Description Matching** | Highlights matching keywords and lists missing ones for you to review manually. | No |
-| **Live Job Search (Google Jobs / SerpApi)** | Searches live job listings by role and city (`search_jobs` + `Show more jobs` pagination), asks for your city if omitted, and renders clickable Apply cards. | No |
-| **Role Suggestions & Job Openings** | Analyzes your uploaded or built resume to suggest best-fit roles, fetch verified live public openings, and surface direct LinkedIn/Indeed/Naukri/Wellfound search links. | No |
+| **Live Job Search (India Only)** | Searches live, URL-checked job openings **in India only** (including US/global companies hiring in Indian cities), renders clean vertical lists instead of tables, rejects non-India queries, and links active India portals (`LinkedIn`, `Indeed India`, `Naukri`, `Glassdoor India`, `Foundit`). | No |
+| **Role Suggestions & Job Openings (India)** | Analyzes your uploaded or built resume to suggest best-fit roles, fetch verified live India openings, and surface direct India job-board search links. | No |
 | **LinkedIn & GitHub Navigation** | Opens your saved profile or a requested user's profile in a new tab. | No |
-| **Resume Edits & Formatting** | Stages summary, skills, experience, project, template, color, and font updates as clear diff cards. | **Only after you click Accept** |
+| **Resume Edits, Sections, Swaps, Moves & Sub-Bullets** | Stages adding or removing entire built-in or custom sections (`manage_resume_section`, with or without saying `"section"`), swapping or rearranging sections (`Swap Projects and Work Experience`, `Rearrange sections...`, `Move X up/down`), moving entries/bullets across sections (`move_resume_content`), adding sub-bullets under existing items without overwriting, plus summary, skills, experience, project, template, color, and font updates in section-tagged **Original Content** vs. **Changed Content** cards. | **Only after you click Accept** |
 | **Version Safety & Rollback** | Saves an undo snapshot before every approved edit so you can restore anytime. | **Protected** |

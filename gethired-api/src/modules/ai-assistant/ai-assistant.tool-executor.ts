@@ -9,6 +9,7 @@ import {
 } from "@/services/resume-mutator";
 import {
   getResumeSnapshot,
+  isInternshipEntry,
   snapshotToBuilderResume,
   type BuilderResumePayload,
 } from "@/services/resume-snapshot";
@@ -488,10 +489,6 @@ const STRONG_ACTION_VERB_REGEX =
 
 const QUANTIFIED_METRIC_REGEX =
   /(\d+%|\$\s*\d|\b\d+(?:\.\d+)?\s*(?:x|k|m|b|ms|s|sec|mins?|hrs?|hours?|days?|users?|requests?|services?|servers?|nodes?|dashboards?|alerts?|pipelines?)\b|\b\d+\+)/i;
-
-function isInternshipEntry(entry: { employmentType?: string; jobTitle?: string }): boolean {
-  return /intern/i.test(`${entry.employmentType || ""} ${entry.jobTitle || ""}`);
-}
 
 function parseMonthYearToMonths(raw?: string, isCurrent?: boolean): number | null {
   if (isCurrent) {
@@ -1133,5 +1130,977 @@ export async function resolveProfileLinkTool(input: {
       normalizedQuery.source === "search"
         ? `Search "${cleanLabelTarget}" on ${platformName}`
         : `Open ${cleanLabelTarget}'s ${platformName} Profile`,
+  };
+}
+
+export interface MoveResumeContentInput {
+  resumeId: string;
+  userId: string;
+  conversationId?: string | null;
+  sourceSection: string;
+  sourceTargetId?: string | null;
+  destinationSection?: string | null;
+  destinationTargetId?: string | null;
+  bulletText?: string | null;
+  relativePosition?: "before" | "after" | "top" | "bottom" | "swap" | "up" | "down";
+  newSectionOrder?: string[];
+  explanation?: string;
+}
+
+export interface MoveResumeContentResult {
+  moved: boolean;
+  mode: "reorder_section" | "swap_sections" | "move_bullet" | "move_item";
+  proposals: StoredProposal[];
+  summary: string;
+  error?: string;
+}
+
+function resolveSectionOrderKey(raw: string, resume: BuilderResumePayload): string | null {
+  const trimmed = raw
+    .replace(/^(?:the|my)\s+/i, "")
+    .replace(/\s+sections?$/i, "")
+    .trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  const customMatch = resume.customSections.find(
+    (c) =>
+      c.id.toLowerCase() === lower ||
+      c.title.toLowerCase() === lower ||
+      c.title.toLowerCase().includes(lower) ||
+      lower.includes(c.title.toLowerCase())
+  );
+  if (customMatch) return customMatch.id;
+  if (resume.sectionOrder.some((s) => s.toLowerCase() === lower)) {
+    return resume.sectionOrder.find((s) => s.toLowerCase() === lower)!;
+  }
+  const normalized = normalizeSectionName(trimmed);
+  if (normalized && !["template", "theme", "sectionOrder", "customSections"].includes(normalized)) {
+    return normalized;
+  }
+  return null;
+}
+
+function formatSectionKeyLabel(key: string, resume: BuilderResumePayload): string {
+  const custom = resume.customSections.find((c) => c.id === key);
+  if (custom?.title) return custom.title;
+  const labels: Record<string, string> = {
+    personal: "Personal Info",
+    summary: "Summary",
+    experience: "Work Experience",
+    internships: "Internships",
+    education: "Education",
+    skills: "Skills",
+    projects: "Projects",
+    certifications: "Certifications",
+    achievements: "Achievements",
+    languages: "Languages",
+    interests: "Interests",
+    references: "References",
+    publications: "Publications",
+    volunteer: "Volunteer",
+    leadership: "Leadership",
+  };
+  return labels[key] || key;
+}
+
+function findEntryByIdOrText<T extends { id: string }>(
+  list: T[],
+  targetId: string | null | undefined,
+  fieldsOf: (item: T) => Array<string | undefined>
+): T | undefined {
+  if (list.length === 0) return undefined;
+  const clean = (targetId || "").trim();
+  if (!clean) return list[0];
+  const exactId = list.find((item) => item.id === clean);
+  if (exactId) return exactId;
+  const idxMatch = clean.match(/^(?:[a-z]+[_-])?#?(\d+)$/i);
+  if (idxMatch) {
+    const idx = Number(idxMatch[1]) - 1;
+    if (idx >= 0 && idx < list.length) return list[idx];
+  }
+  const lower = clean.toLowerCase();
+  return (
+    list.find((item) => fieldsOf(item).some((f) => f && f.trim().toLowerCase() === lower)) ||
+    list.find((item) =>
+      fieldsOf(item).some((f) => f && (f.toLowerCase().includes(lower) || lower.includes(f.toLowerCase())))
+    )
+  );
+}
+
+export async function moveResumeContentTool(input: MoveResumeContentInput): Promise<MoveResumeContentResult> {
+  const { resume } = await getResumeTool(input.resumeId, input.userId);
+  const srcNormalized = normalizeSectionName(input.sourceSection);
+  const dstNormalized = input.destinationSection ? normalizeSectionName(input.destinationSection) : null;
+
+  const isReorderRequest =
+    Boolean(input.newSectionOrder?.length) ||
+    srcNormalized === "sectionOrder" ||
+    dstNormalized === "sectionOrder" ||
+    input.relativePosition === "top" ||
+    input.relativePosition === "bottom" ||
+    input.relativePosition === "swap" ||
+    input.relativePosition === "up" ||
+    input.relativePosition === "down" ||
+    ((input.relativePosition === "before" || input.relativePosition === "after") &&
+      !input.sourceTargetId &&
+      !input.bulletText);
+
+  if (isReorderRequest) {
+    let nextOrder: string[];
+    let resultMode: "reorder_section" | "swap_sections" = "reorder_section";
+    let defaultExplanation = "";
+
+    if (input.relativePosition === "swap") {
+      const sourceKey = resolveSectionOrderKey(input.sourceSection, resume);
+      if (!sourceKey) {
+        return {
+          moved: false,
+          mode: "swap_sections",
+          proposals: [],
+          summary: `Could not identify resume section "${input.sourceSection}" to swap.`,
+          error: "UNKNOWN_SOURCE_SECTION",
+        };
+      }
+      const targetKey = input.destinationSection ? resolveSectionOrderKey(input.destinationSection, resume) : null;
+      if (!targetKey) {
+        return {
+          moved: false,
+          mode: "swap_sections",
+          proposals: [],
+          summary: `Please specify which section to swap "${formatSectionKeyLabel(sourceKey, resume)}" with.`,
+          error: "UNKNOWN_DESTINATION_SECTION",
+        };
+      }
+      if (sourceKey === targetKey) {
+        return {
+          moved: false,
+          mode: "swap_sections",
+          proposals: [],
+          summary: `"${formatSectionKeyLabel(sourceKey, resume)}" cannot be swapped with itself.`,
+          error: "SAME_SECTION",
+        };
+      }
+      const order = [...resume.sectionOrder];
+      if (!order.includes(sourceKey)) order.push(sourceKey);
+      if (!order.includes(targetKey)) order.push(targetKey);
+      const idxA = order.indexOf(sourceKey);
+      const idxB = order.indexOf(targetKey);
+      order[idxA] = targetKey;
+      order[idxB] = sourceKey;
+      nextOrder = order;
+      resultMode = "swap_sections";
+      defaultExplanation = `Swapped ${formatSectionKeyLabel(sourceKey, resume)} and ${formatSectionKeyLabel(
+        targetKey,
+        resume
+      )} sections: ${nextOrder
+        .filter((s) => s !== "personal")
+        .map((s) => formatSectionKeyLabel(s, resume))
+        .join(" → ")}.`;
+    } else if (input.relativePosition === "up" || input.relativePosition === "down") {
+      const sourceKey = resolveSectionOrderKey(input.sourceSection, resume);
+      if (!sourceKey) {
+        return {
+          moved: false,
+          mode: "reorder_section",
+          proposals: [],
+          summary: `Could not identify resume section "${input.sourceSection}" to move.`,
+          error: "UNKNOWN_SOURCE_SECTION",
+        };
+      }
+      const order = [...resume.sectionOrder];
+      if (!order.includes(sourceKey)) order.push(sourceKey);
+      const minIdx = order[0] === "personal" && sourceKey !== "personal" ? 1 : 0;
+      const curIdx = order.indexOf(sourceKey);
+      const targetIdx =
+        input.relativePosition === "up"
+          ? Math.max(minIdx, curIdx - 1)
+          : Math.min(order.length - 1, curIdx + 1);
+      if (targetIdx === curIdx) {
+        return {
+          moved: false,
+          mode: "reorder_section",
+          proposals: [],
+          summary: `${formatSectionKeyLabel(sourceKey, resume)} is already at the ${
+            input.relativePosition === "up" ? "top" : "bottom"
+          } of your resume.`,
+        };
+      }
+      const displaced = order[targetIdx];
+      order[targetIdx] = sourceKey;
+      order[curIdx] = displaced;
+      nextOrder = order;
+      defaultExplanation = `Moved ${formatSectionKeyLabel(sourceKey, resume)} ${input.relativePosition} (swapped with ${formatSectionKeyLabel(
+        displaced,
+        resume
+      )}): ${nextOrder
+        .filter((s) => s !== "personal")
+        .map((s) => formatSectionKeyLabel(s, resume))
+        .join(" → ")}.`;
+    } else if (input.newSectionOrder && input.newSectionOrder.length > 0) {
+      const mapped = input.newSectionOrder
+        .map((s) => resolveSectionOrderKey(s, resume) || s.trim())
+        .filter(Boolean);
+      const seen = new Set(mapped);
+      nextOrder = [...mapped, ...resume.sectionOrder.filter((s) => !seen.has(s))];
+      defaultExplanation = `Rearranged resume sections: ${nextOrder
+        .filter((s) => s !== "personal")
+        .map((s) => formatSectionKeyLabel(s, resume))
+        .join(" → ")}.`;
+    } else {
+      const sourceKey = resolveSectionOrderKey(input.sourceSection, resume);
+      if (!sourceKey) {
+        return {
+          moved: false,
+          mode: "reorder_section",
+          proposals: [],
+          summary: `Could not identify resume section "${input.sourceSection}" to reorder.`,
+          error: "UNKNOWN_SOURCE_SECTION",
+        };
+      }
+      const order = [...resume.sectionOrder].filter((s) => s !== sourceKey);
+      if (!order.includes("personal") && resume.sectionOrder.includes("personal")) {
+        order.unshift("personal");
+      }
+      if (input.relativePosition === "top") {
+        const insertAt = order[0] === "personal" ? 1 : 0;
+        order.splice(insertAt, 0, sourceKey);
+      } else if (input.relativePosition === "bottom" || !input.destinationSection) {
+        order.push(sourceKey);
+      } else {
+        const targetKey = resolveSectionOrderKey(input.destinationSection, resume);
+        if (!targetKey) {
+          return {
+            moved: false,
+            mode: "reorder_section",
+            proposals: [],
+            summary: `Could not identify destination section "${input.destinationSection}".`,
+            error: "UNKNOWN_DESTINATION_SECTION",
+          };
+        }
+        const targetIdx = order.indexOf(targetKey);
+        if (targetIdx < 0) {
+          order.push(sourceKey);
+        } else {
+          const insertIdx = input.relativePosition === "after" ? targetIdx + 1 : targetIdx;
+          order.splice(insertIdx, 0, sourceKey);
+        }
+      }
+      nextOrder = order;
+      defaultExplanation = `Reordered resume sections: ${nextOrder
+        .filter((s) => s !== "personal")
+        .map((s) => formatSectionKeyLabel(s, resume))
+        .join(" → ")}.`;
+    }
+
+    const explanation = input.explanation?.trim() || defaultExplanation;
+    const proposal = await createEditProposalTool({
+      resumeId: input.resumeId,
+      userId: input.userId,
+      conversationId: input.conversationId,
+      section: "sectionOrder",
+      operation: "update",
+      proposedData: { sectionOrder: nextOrder },
+      explanation,
+    });
+    return {
+      moved: true,
+      mode: resultMode,
+      proposals: [proposal],
+      summary: explanation,
+    };
+  }
+
+  const customDestByName =
+    input.destinationSection &&
+    (!dstNormalized ||
+      dstNormalized === "customSections" ||
+      dstNormalized === "publications" ||
+      dstNormalized === "volunteer" ||
+      dstNormalized === "leadership")
+      ? resume.customSections.find(
+          (c) =>
+            c.id === input.destinationSection ||
+            c.id === dstNormalized ||
+            c.title.toLowerCase().includes(input.destinationSection!.trim().toLowerCase())
+        )
+      : undefined;
+
+  const destSection: SupportedSection | null = dstNormalized || (customDestByName ? "customSections" : null);
+  if (!destSection) {
+    return {
+      moved: false,
+      mode: input.bulletText ? "move_bullet" : "move_item",
+      proposals: [],
+      summary: `Could not identify destination section "${input.destinationSection || ""}".`,
+      error: "UNKNOWN_DESTINATION_SECTION",
+    };
+  }
+
+  // Resolve source custom section fallback if the user passed custom section name directly
+  const customSourceByName =
+    !srcNormalized ||
+    srcNormalized === "customSections" ||
+    srcNormalized === "publications" ||
+    srcNormalized === "volunteer" ||
+    srcNormalized === "leadership"
+      ? resume.customSections.find(
+          (c) =>
+            c.id === input.sourceSection ||
+            c.id === srcNormalized ||
+            c.title.toLowerCase().includes(input.sourceSection.trim().toLowerCase())
+        )
+      : undefined;
+
+  const effectiveSourceSection: SupportedSection | null = srcNormalized || (customSourceByName ? "customSections" : null);
+  if (!effectiveSourceSection) {
+    return {
+      moved: false,
+      mode: input.bulletText ? "move_bullet" : "move_item",
+      proposals: [],
+      summary: `Could not identify source section "${input.sourceSection}".`,
+      error: "UNKNOWN_SOURCE_SECTION",
+    };
+  }
+
+  // Case 2: Move a bullet / sub-item between items (same section or cross-section)
+  if (input.bulletText && input.bulletText.trim()) {
+    const rawBullet = input.bulletText.trim();
+    const bulletNeedle = rawBullet.toLowerCase();
+
+    const extractSourceBulletsAndTarget = (): { targetId: string; bullets: string[]; matchedBullet: string; label: string } | null => {
+      if (effectiveSourceSection === "experience" || effectiveSourceSection === "internships") {
+        const list = resume.experience.filter((e) =>
+          effectiveSourceSection === "internships" ? isInternshipEntry(e) : !isInternshipEntry(e)
+        );
+        const item = findEntryByIdOrText(list, input.sourceTargetId, (e) => [
+          e.jobTitle,
+          e.company,
+          `${e.jobTitle} at ${e.company}`,
+        ]);
+        if (!item) return null;
+        const bullets = item.bullets.length ? item.bullets : item.description.split(/\r?\n/).filter(Boolean);
+        const matched =
+          bullets.find((b) => b.trim().toLowerCase() === bulletNeedle) ||
+          bullets.find((b) => b.toLowerCase().includes(bulletNeedle)) ||
+          rawBullet;
+        return { targetId: item.id, bullets, matchedBullet: matched, label: `${item.jobTitle} at ${item.company}` };
+      }
+      if (effectiveSourceSection === "projects") {
+        const item = findEntryByIdOrText(resume.projects, input.sourceTargetId, (p) => [p.title, p.role]);
+        if (!item) return null;
+        const bullets = item.bullets.length ? item.bullets : item.description.split(/\r?\n/).filter(Boolean);
+        const matched =
+          bullets.find((b) => b.trim().toLowerCase() === bulletNeedle) ||
+          bullets.find((b) => b.toLowerCase().includes(bulletNeedle)) ||
+          rawBullet;
+        return { targetId: item.id, bullets, matchedBullet: matched, label: item.title };
+      }
+      if (effectiveSourceSection === "publications" || effectiveSourceSection === "volunteer" || effectiveSourceSection === "leadership" || effectiveSourceSection === "customSections") {
+        const item = customSourceByName || findEntryByIdOrText(resume.customSections, input.sourceTargetId, (c) => [c.title, c.id]);
+        if (!item) return null;
+        const items = item.items || [];
+        const matched =
+          items.find((b) => b.trim().toLowerCase() === bulletNeedle) ||
+          items.find((b) => b.toLowerCase().includes(bulletNeedle)) ||
+          rawBullet;
+        return { targetId: item.id, bullets: items, matchedBullet: matched, label: item.title };
+      }
+      return null;
+    };
+
+    const srcInfo = extractSourceBulletsAndTarget();
+    if (!srcInfo) {
+      return {
+        moved: false,
+        mode: "move_bullet",
+        proposals: [],
+        summary: `Could not find matching source item in "${effectiveSourceSection}".`,
+        error: "SOURCE_ITEM_NOT_FOUND",
+      };
+    }
+
+    // Resolve destination target item if applicable
+    let dstTargetId = input.destinationTargetId ?? null;
+    if (destSection === "experience" || destSection === "internships") {
+      const dstList = resume.experience.filter((e) =>
+        destSection === "internships" ? isInternshipEntry(e) : !isInternshipEntry(e)
+      );
+      const dstItem = findEntryByIdOrText(dstList, dstTargetId, (e) => [e.jobTitle, e.company, `${e.jobTitle} at ${e.company}`]);
+      if (dstItem) dstTargetId = dstItem.id;
+    } else if (destSection === "projects") {
+      const dstItem = findEntryByIdOrText(resume.projects, dstTargetId, (p) => [p.title, p.role]);
+      if (dstItem) dstTargetId = dstItem.id;
+    } else if (destSection === "education") {
+      const dstItem = findEntryByIdOrText(resume.education, dstTargetId, (ed) => [ed.institution, ed.degree]);
+      if (dstItem) dstTargetId = dstItem.id;
+    } else if (destSection === "customSections" || destSection === "publications" || destSection === "volunteer" || destSection === "leadership") {
+      const dstItem = findEntryByIdOrText(resume.customSections, dstTargetId || input.destinationSection, (c) => [c.title, c.id]);
+      if (dstItem) dstTargetId = dstItem.id;
+    }
+
+    const proposals: StoredProposal[] = [];
+    // Stage destination addition FIRST so no data can be lost if user applies only one card
+    const destPayload: Record<string, unknown> =
+      destSection === "education"
+        ? { addDetails: [srcInfo.matchedBullet] }
+        : destSection === "skills"
+          ? { skills: [srcInfo.matchedBullet] }
+          : destSection === "achievements"
+            ? { title: srcInfo.matchedBullet, description: srcInfo.matchedBullet }
+            : destSection === "summary"
+              ? { summary: resume.summary ? `${resume.summary.trim()} ${srcInfo.matchedBullet}` : srcInfo.matchedBullet }
+              : { addBullets: [srcInfo.matchedBullet] };
+
+    const destOperation: SupportedOperation =
+      destSection === "skills" || destSection === "achievements" ? "add" : "update";
+
+    const destProposal = await createEditProposalTool({
+      resumeId: input.resumeId,
+      userId: input.userId,
+      conversationId: input.conversationId,
+      section: destSection,
+      operation: destOperation,
+      targetId: destTargetId,
+      proposedData: destPayload,
+      explanation: `Added moved bullet point into ${destSection}${dstTargetId ? "" : ""}: "${srcInfo.matchedBullet}".`,
+    });
+    proposals.push(destProposal);
+
+    const srcProposal = await createEditProposalTool({
+      resumeId: input.resumeId,
+      userId: input.userId,
+      conversationId: input.conversationId,
+      section: effectiveSourceSection,
+      operation: "update",
+      targetId: srcInfo.targetId,
+      proposedData: { removeBullets: [srcInfo.matchedBullet] },
+      explanation: `Removed moved bullet point from ${srcInfo.label}: "${srcInfo.matchedBullet}".`,
+    });
+    proposals.push(srcProposal);
+
+    const summary =
+      input.explanation?.trim() ||
+      `Moved bullet "${srcInfo.matchedBullet}" from ${effectiveSourceSection} (${srcInfo.label}) to ${destSection}.`;
+    return {
+      moved: true,
+      mode: "move_bullet",
+      proposals,
+      summary,
+    };
+  }
+
+  // Case 3: Move an entire entry from effectiveSourceSection -> destSection
+  const destPayloadList: Array<{ data: Record<string, unknown>; label: string }> = [];
+  let sourceRemoveTargetId: string | null = null;
+
+  if (effectiveSourceSection === "experience" || effectiveSourceSection === "internships") {
+    const srcList = resume.experience.filter((e) =>
+      effectiveSourceSection === "internships" ? isInternshipEntry(e) : !isInternshipEntry(e)
+    );
+    const srcItem = findEntryByIdOrText(srcList, input.sourceTargetId, (e) => [
+      e.jobTitle,
+      e.company,
+      `${e.jobTitle} at ${e.company}`,
+    ]);
+    if (!srcItem) {
+      return {
+        moved: false,
+        mode: "move_item",
+        proposals: [],
+        summary: `No matching entry found in ${effectiveSourceSection} to move.`,
+        error: "SOURCE_ITEM_NOT_FOUND",
+      };
+    }
+    sourceRemoveTargetId = srcItem.id;
+    const bullets = srcItem.bullets.length ? srcItem.bullets : srcItem.description.split(/\r?\n/).filter(Boolean);
+
+    if (destSection === "experience" || destSection === "internships") {
+      destPayloadList.push({
+        label: `${srcItem.jobTitle} at ${srcItem.company}`,
+        data: {
+          jobTitle: srcItem.jobTitle,
+          company: srcItem.company,
+          location: srcItem.location,
+          startDate: srcItem.startDate,
+          endDate: srcItem.isCurrent ? "" : srcItem.endDate,
+          isCurrent: srcItem.isCurrent,
+          employmentType: destSection === "internships" ? "Internship" : "Full-time",
+          description: srcItem.description,
+          bullets,
+        },
+      });
+    } else if (destSection === "projects") {
+      destPayloadList.push({
+        label: `${srcItem.jobTitle} (${srcItem.company})`,
+        data: {
+          title: srcItem.company ? `${srcItem.jobTitle} — ${srcItem.company}` : srcItem.jobTitle,
+          role: srcItem.jobTitle,
+          startDate: srcItem.startDate,
+          endDate: srcItem.endDate,
+          description: srcItem.description,
+          bullets,
+        },
+      });
+    } else {
+      destPayloadList.push({
+        label: `${srcItem.jobTitle} at ${srcItem.company}`,
+        data: {
+          title: `${srcItem.jobTitle}${srcItem.company ? ` at ${srcItem.company}` : ""}`,
+          content: srcItem.description,
+          items: bullets.length ? bullets : [`${srcItem.jobTitle} at ${srcItem.company}`],
+          description: srcItem.description || `${srcItem.jobTitle} at ${srcItem.company}`,
+        },
+      });
+    }
+  } else if (effectiveSourceSection === "projects") {
+    const srcItem = findEntryByIdOrText(resume.projects, input.sourceTargetId, (p) => [p.title, p.role]);
+    if (!srcItem) {
+      return {
+        moved: false,
+        mode: "move_item",
+        proposals: [],
+        summary: "No matching project entry found to move.",
+        error: "SOURCE_ITEM_NOT_FOUND",
+      };
+    }
+    sourceRemoveTargetId = srcItem.id;
+    const bullets = srcItem.bullets.length ? srcItem.bullets : srcItem.description.split(/\r?\n/).filter(Boolean);
+
+    if (destSection === "experience" || destSection === "internships") {
+      destPayloadList.push({
+        label: srcItem.title,
+        data: {
+          jobTitle: srcItem.role || srcItem.title,
+          company: srcItem.role ? srcItem.title : "Project",
+          startDate: srcItem.startDate,
+          endDate: srcItem.endDate,
+          employmentType: destSection === "internships" ? "Internship" : "Full-time",
+          description: srcItem.description,
+          bullets,
+        },
+      });
+    } else {
+      destPayloadList.push({
+        label: srcItem.title,
+        data: {
+          title: srcItem.title,
+          content: srcItem.description,
+          items: bullets.length ? bullets : [srcItem.title],
+          description: srcItem.description || srcItem.title,
+        },
+      });
+    }
+  } else if (effectiveSourceSection === "certifications") {
+    const srcItem = findEntryByIdOrText(resume.certifications, input.sourceTargetId, (c) => [c.name, c.issuer]);
+    if (!srcItem) {
+      return {
+        moved: false,
+        mode: "move_item",
+        proposals: [],
+        summary: "No matching certification found to move.",
+        error: "SOURCE_ITEM_NOT_FOUND",
+      };
+    }
+    sourceRemoveTargetId = srcItem.id;
+    destPayloadList.push({
+      label: srcItem.name,
+      data: {
+        title: srcItem.name,
+        date: srcItem.date,
+        description: srcItem.issuer ? `Issued by ${srcItem.issuer}` : srcItem.name,
+        items: [srcItem.issuer ? `${srcItem.name} (${srcItem.issuer})` : srcItem.name],
+      },
+    });
+  } else if (effectiveSourceSection === "achievements") {
+    const srcItem = findEntryByIdOrText(resume.achievements, input.sourceTargetId, (a) => [a.title, a.description]);
+    if (!srcItem) {
+      return {
+        moved: false,
+        mode: "move_item",
+        proposals: [],
+        summary: "No matching achievement found to move.",
+        error: "SOURCE_ITEM_NOT_FOUND",
+      };
+    }
+    sourceRemoveTargetId = srcItem.id;
+    destPayloadList.push({
+      label: srcItem.title,
+      data: {
+        name: srcItem.title,
+        title: srcItem.title,
+        date: srcItem.date,
+        content: srcItem.description,
+        description: srcItem.description,
+        items: [srcItem.description ? `${srcItem.title}: ${srcItem.description}` : srcItem.title],
+      },
+    });
+  } else if (effectiveSourceSection === "publications" || effectiveSourceSection === "volunteer" || effectiveSourceSection === "leadership" || effectiveSourceSection === "customSections") {
+    const srcItem = customSourceByName || findEntryByIdOrText(resume.customSections, input.sourceTargetId, (c) => [c.title, c.id]);
+    if (!srcItem) {
+      return {
+        moved: false,
+        mode: "move_item",
+        proposals: [],
+        summary: `No matching section item found in "${input.sourceSection}" to move.`,
+        error: "SOURCE_ITEM_NOT_FOUND",
+      };
+    }
+    sourceRemoveTargetId = srcItem.id;
+    const bullets = srcItem.items?.length ? srcItem.items : srcItem.content ? srcItem.content.split(/\r?\n/).filter(Boolean) : [];
+    destPayloadList.push({
+      label: srcItem.title,
+      data:
+        destSection === "experience" || destSection === "internships"
+          ? {
+              jobTitle: srcItem.title,
+              company: srcItem.title,
+              employmentType: destSection === "internships" ? "Internship" : "Full-time",
+              description: srcItem.content,
+              bullets,
+            }
+          : destSection === "projects"
+            ? {
+                title: srcItem.title,
+                description: srcItem.content,
+                bullets,
+              }
+            : {
+                title: srcItem.title,
+                content: srcItem.content,
+                items: bullets,
+                description: srcItem.content || bullets.join("; "),
+              },
+    });
+  }
+
+  if (destPayloadList.length === 0 || !sourceRemoveTargetId) {
+    return {
+      moved: false,
+      mode: "move_item",
+      proposals: [],
+      summary: `Moving an entry from "${effectiveSourceSection}" to "${destSection}" is not supported or the item was not found.`,
+      error: "UNSUPPORTED_MOVE",
+    };
+  }
+
+  const proposals: StoredProposal[] = [];
+  for (const item of destPayloadList) {
+    const addProp = await createEditProposalTool({
+      resumeId: input.resumeId,
+      userId: input.userId,
+      conversationId: input.conversationId,
+      section: destSection,
+      operation: "add",
+      targetId: input.destinationTargetId ?? customDestByName?.id ?? null,
+      proposedData: item.data,
+      explanation: `Moved "${item.label}" into ${destSection}.`,
+    });
+    proposals.push(addProp);
+  }
+
+  const removeProp = await createEditProposalTool({
+    resumeId: input.resumeId,
+    userId: input.userId,
+    conversationId: input.conversationId,
+    section: effectiveSourceSection,
+    operation: "remove",
+    targetId: sourceRemoveTargetId,
+    proposedData: {},
+    explanation: `Removed "${destPayloadList[0].label}" from ${effectiveSourceSection} after moving it to ${destSection}.`,
+  });
+  proposals.push(removeProp);
+
+  const summary =
+    input.explanation?.trim() ||
+    `Moved "${destPayloadList[0].label}" from ${effectiveSourceSection} to ${destSection}.`;
+  return {
+    moved: true,
+    mode: "move_item",
+    proposals,
+    summary,
+  };
+}
+
+export interface ManageResumeSectionInput {
+  resumeId: string;
+  userId: string;
+  conversationId?: string | null;
+  action: "add" | "remove" | "hide" | "show";
+  sectionName: string;
+  title?: string;
+  content?: string;
+  items?: string[];
+  position?: "top" | "bottom" | "before" | "after";
+  anchorSection?: string;
+  explanation?: string;
+}
+
+export interface ManageResumeSectionResult {
+  success: boolean;
+  action: "add" | "remove" | "hide" | "show";
+  sectionKey: string;
+  proposals: StoredProposal[];
+  summary: string;
+  error?: string;
+}
+
+export async function manageResumeSectionTool(input: ManageResumeSectionInput): Promise<ManageResumeSectionResult> {
+  const { resume } = await getResumeTool(input.resumeId, input.userId);
+  const rawName = input.sectionName.trim();
+  const lowerName = rawName.toLowerCase();
+
+  const customMatch = resume.customSections.find(
+    (c) =>
+      c.id.toLowerCase() === lowerName ||
+      c.title.toLowerCase() === lowerName ||
+      (lowerName.length >= 3 && c.title.toLowerCase().includes(lowerName))
+  );
+  const norm = normalizeSectionName(rawName);
+
+  if (norm === "personal" || norm === "template" || norm === "theme" || norm === "sectionOrder") {
+    return {
+      success: false,
+      action: input.action,
+      sectionKey: norm,
+      proposals: [],
+      summary: `Cannot ${input.action} built-in metadata section "${rawName}" as a resume section.`,
+      error: "UNSUPPORTED_SECTION_ACTION",
+    };
+  }
+
+  const proposals: StoredProposal[] = [];
+
+  if (input.action === "hide" || input.action === "show") {
+    const key = customMatch?.id || norm || rawName;
+    const label = customMatch?.title || norm || rawName;
+    const prop = await createEditProposalTool({
+      resumeId: input.resumeId,
+      userId: input.userId,
+      conversationId: input.conversationId,
+      section: "sectionOrder",
+      operation: "update",
+      proposedData: input.action === "hide" ? { hideSection: key } : { showSection: key },
+      explanation: input.explanation?.trim() || `${input.action === "hide" ? "Hid" : "Shown"} the "${label}" section.`,
+    });
+    proposals.push(prop);
+    return {
+      success: true,
+      action: input.action,
+      sectionKey: key,
+      proposals,
+      summary: prop.explanation,
+    };
+  }
+
+  if (input.action === "remove") {
+    if (customMatch) {
+      const prop = await createEditProposalTool({
+        resumeId: input.resumeId,
+        userId: input.userId,
+        conversationId: input.conversationId,
+        section: "customSections",
+        operation: "remove",
+        targetId: customMatch.id,
+        proposedData: { id: customMatch.id, wholeSection: true },
+        explanation: input.explanation?.trim() || `Removed the "${customMatch.title}" section from the resume.`,
+      });
+      proposals.push(prop);
+      return {
+        success: true,
+        action: "remove",
+        sectionKey: customMatch.id,
+        proposals,
+        summary: prop.explanation,
+      };
+    }
+
+    if (!norm) {
+      return {
+        success: false,
+        action: "remove",
+        sectionKey: rawName,
+        proposals: [],
+        summary: `Section "${rawName}" does not exist on your resume.`,
+        error: "SECTION_NOT_FOUND",
+      };
+    }
+
+    const snap = extractSectionSnapshot(resume, norm);
+    const hasItems = Array.isArray(snap) ? snap.length > 0 : Boolean(snap);
+    const inOrder = resume.sectionOrder.includes(norm);
+    if (!inOrder && !hasItems) {
+      return {
+        success: false,
+        action: "remove",
+        sectionKey: norm,
+        proposals: [],
+        summary: `The "${rawName}" section is not currently present on your resume.`,
+        error: "SECTION_NOT_FOUND",
+      };
+    }
+
+    const prop = await createEditProposalTool({
+      resumeId: input.resumeId,
+      userId: input.userId,
+      conversationId: input.conversationId,
+      section: norm,
+      operation: "remove",
+      targetId: null,
+      proposedData: { wholeSection: true },
+      explanation: input.explanation?.trim() || `Removed the "${rawName}" section from your resume.`,
+    });
+    proposals.push(prop);
+    return {
+      success: true,
+      action: "remove",
+      sectionKey: norm,
+      proposals,
+      summary: prop.explanation,
+    };
+  }
+
+  // action === "add"
+  const cleanItems = (input.items || []).map((x) => x.trim()).filter(Boolean);
+  const cleanContent = input.content?.trim() || "";
+  const isCustomKind =
+    Boolean(customMatch) ||
+    !norm ||
+    norm === "customSections" ||
+    norm === "publications" ||
+    norm === "volunteer" ||
+    norm === "leadership";
+
+  if (isCustomKind) {
+    const targetSection: SupportedSection =
+      norm && ["publications", "volunteer", "leadership"].includes(norm) && !customMatch ? norm : "customSections";
+    const secId =
+      customMatch?.id ||
+      (targetSection === "customSections" ? `custom-${Date.now()}` : targetSection);
+    const secTitle =
+      input.title?.trim() ||
+      customMatch?.title ||
+      (norm === "publications"
+        ? "Publications"
+        : norm === "volunteer"
+          ? "Volunteer Experience"
+          : norm === "leadership"
+            ? "Leadership Experience"
+            : rawName);
+
+    const addProp = await createEditProposalTool({
+      resumeId: input.resumeId,
+      userId: input.userId,
+      conversationId: input.conversationId,
+      section: targetSection,
+      operation: "add",
+      targetId: customMatch?.id ?? null,
+      proposedData: {
+        ...(targetSection === "customSections" ? { id: secId } : {}),
+        title: secTitle,
+        content: cleanContent,
+        items: cleanItems,
+      },
+      explanation:
+        input.explanation?.trim() ||
+        `Added the "${secTitle}" section to your resume${cleanItems.length ? ` with ${cleanItems.length} item(s)` : ""}.`,
+    });
+    proposals.push(addProp);
+
+    if (input.position) {
+      const orderProp = await createEditProposalTool({
+        resumeId: input.resumeId,
+        userId: input.userId,
+        conversationId: input.conversationId,
+        section: "sectionOrder",
+        operation: "update",
+        proposedData: {
+          addSection: secId,
+          position: input.position,
+          ...(input.anchorSection ? { anchorSection: input.anchorSection } : {}),
+        },
+        explanation: `Placed "${secTitle}" at the requested position in sectionOrder.`,
+      });
+      proposals.push(orderProp);
+    }
+
+    return {
+      success: true,
+      action: "add",
+      sectionKey: secId,
+      proposals,
+      summary: addProp.explanation,
+    };
+  }
+
+  // Standard built-in sections (summary, interests, skills, projects, certifications, achievements, languages, references, education, experience, internships)
+  if ((norm === "summary" || norm === "interests") && cleanContent) {
+    const contentProp = await createEditProposalTool({
+      resumeId: input.resumeId,
+      userId: input.userId,
+      conversationId: input.conversationId,
+      section: norm,
+      operation: "add",
+      proposedData: norm === "summary" ? { summary: cleanContent } : { interests: cleanContent },
+      explanation: input.explanation?.trim() || `Added the "${norm}" section with your provided content.`,
+    });
+    proposals.push(contentProp);
+  } else if (norm === "skills" && cleanItems.length > 0) {
+    const skillProp = await createEditProposalTool({
+      resumeId: input.resumeId,
+      userId: input.userId,
+      conversationId: input.conversationId,
+      section: "skills",
+      operation: "add",
+      proposedData: { skills: cleanItems },
+      explanation: input.explanation?.trim() || `Added the Skills section with ${cleanItems.join(", ")}.`,
+    });
+    proposals.push(skillProp);
+  } else if (norm === "achievements" && cleanItems.length > 0) {
+    for (const itemTitle of cleanItems) {
+      const achProp = await createEditProposalTool({
+        resumeId: input.resumeId,
+        userId: input.userId,
+        conversationId: input.conversationId,
+        section: "achievements",
+        operation: "add",
+        proposedData: { title: itemTitle },
+        explanation: `Added "${itemTitle}" under Achievements.`,
+      });
+      proposals.push(achProp);
+    }
+  } else {
+    const alreadyVisible = resume.sectionOrder.includes(norm) && !resume.hiddenSections.includes(norm);
+    if (alreadyVisible) {
+      return {
+        success: true,
+        action: "add",
+        sectionKey: norm,
+        proposals: [],
+        summary: `The "${rawName}" section is already on your resume. Share specific details or items and I can add them under it.`,
+      };
+    }
+
+    const orderProp = await createEditProposalTool({
+      resumeId: input.resumeId,
+      userId: input.userId,
+      conversationId: input.conversationId,
+      section: "sectionOrder",
+      operation: "add",
+      proposedData: {
+        addSection: norm,
+        ...(input.position ? { position: input.position } : {}),
+        ...(input.anchorSection ? { anchorSection: input.anchorSection } : {}),
+      },
+      explanation: input.explanation?.trim() || `Added the "${rawName}" section to your resume.`,
+    });
+    proposals.push(orderProp);
+  }
+
+  return {
+    success: true,
+    action: "add",
+    sectionKey: norm,
+    proposals,
+    summary: proposals[0]?.explanation || `Added the "${rawName}" section to your resume.`,
   };
 }

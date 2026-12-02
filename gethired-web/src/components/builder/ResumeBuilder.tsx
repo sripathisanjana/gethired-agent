@@ -805,6 +805,7 @@ export function ResumeBuilder({ initialResume, initialPrompt }: ResumeBuilderPro
             <AiAssistantPanel
               resumeId={resume.id}
               resumeTitle={resume.title}
+              resume={resume}
               initialPrompt={initialPrompt}
               proposals={proposals}
               onProposalsChange={setProposals}

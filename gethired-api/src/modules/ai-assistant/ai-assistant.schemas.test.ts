@@ -138,4 +138,45 @@ describe("ai-assistant.schemas", () => {
     expect(valid.operation).toBe("update");
     expect(valid.sanitizedChanges).toEqual({ summary: "Focused backend summary" });
   });
+
+  it("normalizes sectionOrder and sub-bullet fields without dropping valid payloads", () => {
+    expect(normalizeSectionName("section_order")).toBe("sectionOrder");
+    expect(normalizeSectionName("layout")).toBe("sectionOrder");
+
+    const orderPayload = sanitizeProposedPayload("sectionOrder", {
+      order: ["summary", "projects", "experience", "skills"],
+    });
+    expect(orderPayload).toEqual({
+      sectionOrder: ["summary", "projects", "experience", "skills"],
+    });
+
+    const expSubBullet = sanitizeProposedPayload("experience", {
+      addBullets: ["Reduced API p95 latency by 35%"],
+      removeBullets: ["Worked on old endpoint"],
+      employmentType: "Full-time",
+    });
+    expect(expSubBullet).toEqual({
+      addBullets: ["Reduced API p95 latency by 35%"],
+      removeBullets: ["Worked on old endpoint"],
+      employmentType: "Full-time",
+    });
+
+    const customItemsPayload = sanitizeProposedPayload("customSections", {
+      addItems: ["Published IEEE paper on distributed tracing"],
+    });
+    expect(customItemsPayload).toEqual({
+      addItems: ["Published IEEE paper on distributed tracing"],
+    });
+
+    const swapPayload = sanitizeProposedPayload("sectionOrder", {
+      swapSections: [" Projects ", "Work Experience"],
+    });
+    expect(swapPayload).toEqual({
+      swapSections: ["Projects", "Work Experience"],
+    });
+
+    expect(() =>
+      sanitizeProposedPayload("sectionOrder", { swapSections: ["Projects"] })
+    ).toThrow(/exactly two section names/i);
+  });
 });

@@ -26,7 +26,9 @@ import {
   getProposalTool,
   getResumeSectionTool,
   getResumeTool,
+  manageResumeSectionTool,
   mapProposalRow,
+  moveResumeContentTool,
   normalizeSocialProfileUrl,
   proposeResumeEditTool,
   rejectResumeEditTool,
@@ -213,21 +215,29 @@ export async function streamAssistantChat(input: {
     .from(aiChatMessages)
     .where(eq(aiChatMessages.conversationId, conversationId))
     .orderBy(desc(aiChatMessages.createdAt))
-    .limit(6);
-  const historyRows = [...recentHistoryDesc].reverse();
+    .limit(10);
+  const rawHistory = [...recentHistoryDesc].reverse();
 
-  await db.insert(aiChatMessages).values({
-    conversationId,
-    resumeId: input.resumeId,
-    userId: input.userId,
-    role: "user",
-    message: input.message,
-  });
+  // Keep only complete [user -> assistant] pairs so failed/unanswered old queries never hijack new requests
+  const pairedMessages: ModelMessage[] = [];
+  let lastCompletedCreatedAt: Date | null = null;
+  for (let i = 0; i < rawHistory.length; i++) {
+    const cur = rawHistory[i];
+    const next = rawHistory[i + 1];
+    if (cur?.role === "user" && next?.role === "assistant") {
+      pairedMessages.push({ role: "user", content: cur.message });
+      pairedMessages.push({ role: "assistant", content: next.message });
+      lastCompletedCreatedAt = next.createdAt;
+      i += 1;
+    }
+  }
+  const priorMessages = pairedMessages.slice(-6);
 
-  const priorMessages: ModelMessage[] = historyRows.map((row) => ({
-    role: row.role === "assistant" ? "assistant" : "user",
-    content: row.message,
-  }));
+  const now = new Date();
+  const toLocalDateKey = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const currentDateLabel = toLocalDateKey(now);
+  const isNewDaySession = Boolean(lastCompletedCreatedAt && toLocalDateKey(lastCompletedCreatedAt) !== currentDateLabel);
 
   const { assistantText, proposalsCreated, actions, jobSuggestions, jobSearch } = await executeAgentLoop({
     resumeId: input.resumeId,
@@ -236,11 +246,26 @@ export async function streamAssistantChat(input: {
     resume,
     uploadedExtractedText: metadata.uploadedExtractedText,
     priorMessages,
+    isNewDaySession,
+    currentDateLabel,
     message: input.message,
     jobDescription: input.jobDescription,
     modelOverride: input.modelOverride,
     maxToolSteps: input.maxToolSteps,
     onEvent: input.onEvent,
+  });
+
+  // Persist user + assistant messages together after execution succeeds so errored turns leave no dangling prompt
+  const userCreatedAt = new Date();
+  const assistantCreatedAt = new Date(userCreatedAt.getTime() + 1);
+
+  await db.insert(aiChatMessages).values({
+    conversationId,
+    resumeId: input.resumeId,
+    userId: input.userId,
+    role: "user",
+    message: input.message,
+    createdAt: userCreatedAt,
   });
 
   await db.insert(aiChatMessages).values({
@@ -255,11 +280,12 @@ export async function streamAssistantChat(input: {
       ...(jobSuggestions ? { jobSuggestions } : {}),
       ...(jobSearch ? { jobSearch } : {}),
     },
+    createdAt: assistantCreatedAt,
   });
 
   await db
     .update(chatConversations)
-    .set({ updatedAt: new Date() })
+    .set({ updatedAt: assistantCreatedAt })
     .where(eq(chatConversations.id, conversationId));
 
   input.onEvent({
@@ -267,6 +293,7 @@ export async function streamAssistantChat(input: {
     data: {
       conversationId,
       message: assistantText,
+      createdAt: assistantCreatedAt.toISOString(),
       proposals: proposalsCreated,
       actions,
       ...(jobSuggestions ? { jobSuggestions } : {}),
@@ -343,6 +370,8 @@ export {
   getProposalTool,
   getResumeSectionTool,
   getResumeTool,
+  manageResumeSectionTool,
+  moveResumeContentTool,
   normalizeSectionName,
   normalizeSocialProfileUrl,
   proposeResumeEditTool,

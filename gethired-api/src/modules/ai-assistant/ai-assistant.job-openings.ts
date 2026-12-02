@@ -1,9 +1,15 @@
 import { env } from "@/config/env";
 import type { BuilderResumePayload } from "@/services/resume-snapshot";
 import { getResumeTool, resolveAtsExperienceLevel, type ExperienceLevel } from "./ai-assistant.tool-executor";
+import {
+  INDIA_LOCATION_PATTERN,
+  isJobLocationInIndia,
+  isJobPostingLive,
+  validateIndiaRequestedLocation,
+} from "@/modules/jobs/job-search.service";
 
 export interface JobPortalSearchLink {
-  portal: "linkedin" | "indeed" | "naukri" | "wellfound" | "internshala";
+  portal: "linkedin" | "indeed" | "naukri" | "glassdoor" | "foundit" | "wellfound" | "internshala";
   label: string;
   url: string;
 }
@@ -308,12 +314,6 @@ export function extractSkillsFromCorpus(corpusText: string, explicitSkills: stri
   return collected;
 }
 
-function detectIndiaLocation(location: string): boolean {
-  return /\b(india|bengaluru|bangalore|hyderabad|pune|mumbai|delhi|ncr|noida|gurgaon|gurugram|chennai|kolkata|ahmedabad|jaipur|kochi)\b/i.test(
-    location
-  );
-}
-
 export function buildPortalSearchLinks(
   roleQuery: string,
   location: string,
@@ -321,16 +321,17 @@ export function buildPortalSearchLinks(
   workMode: "any" | "remote" | "onsite" | "hybrid"
 ): JobPortalSearchLink[] {
   const cleanQuery = roleQuery.trim() || "Software Engineer";
-  const isGlobalRemote = !location || /^remote(\s*\/\s*global)?$/i.test(location.trim());
-  const locQuery = isGlobalRemote ? "" : location.trim();
-  const isIndia = detectIndiaLocation(locQuery);
+  const validated = validateIndiaRequestedLocation(location || "India");
+  const baseLoc = validated.valid ? validated.normalizedLocation : "India";
+  const locQuery = /\bindia\b/i.test(baseLoc) ? baseLoc : `${baseLoc}, India`;
 
   const links: JobPortalSearchLink[] = [];
 
-  // 1. LinkedIn Jobs
+  // 1. LinkedIn Jobs (India-scoped, past 30 days live postings filter)
   const linkedInUrl = new URL("https://www.linkedin.com/jobs/search/");
   linkedInUrl.searchParams.set("keywords", cleanQuery);
-  if (locQuery) linkedInUrl.searchParams.set("location", locQuery);
+  linkedInUrl.searchParams.set("location", locQuery);
+  linkedInUrl.searchParams.set("f_TPR", "r2592000");
   if (workMode === "remote") linkedInUrl.searchParams.set("f_WT", "2");
   else if (workMode === "hybrid") linkedInUrl.searchParams.set("f_WT", "3");
   else if (workMode === "onsite") linkedInUrl.searchParams.set("f_WT", "1");
@@ -338,52 +339,73 @@ export function buildPortalSearchLinks(
   else if (level === "entry") linkedInUrl.searchParams.set("f_E", "2");
   links.push({
     portal: "linkedin",
-    label: `LinkedIn Jobs (${cleanQuery})`,
+    label: `LinkedIn Jobs India (${cleanQuery})`,
     url: linkedInUrl.toString(),
   });
 
-  // 2. Indeed (region-aware)
-  const indeedUrl = new URL(isIndia ? "https://in.indeed.com/jobs" : "https://www.indeed.com/jobs");
+  // 2. Indeed India (strictly in.indeed.com, active last 14 days)
+  const indeedUrl = new URL("https://in.indeed.com/jobs");
   indeedUrl.searchParams.set("q", workMode === "remote" && !/remote/i.test(cleanQuery) ? `${cleanQuery} remote` : cleanQuery);
-  if (locQuery) indeedUrl.searchParams.set("l", locQuery);
+  indeedUrl.searchParams.set("l", locQuery);
+  indeedUrl.searchParams.set("fromage", "14");
   links.push({
     portal: "indeed",
-    label: `Indeed (${cleanQuery})`,
+    label: `Indeed India (${cleanQuery})`,
     url: indeedUrl.toString(),
   });
 
-  // 3. Internshala for freshers/interns OR Naukri for India OR Wellfound for tech/startups
+  // 3. Internshala for freshers/interns OR Naukri + Foundit + Wellfound India
   const slug = cleanQuery.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
   if (level === "fresher" && /intern/i.test(cleanQuery)) {
-    const internshalaUrl = new URL(`https://internshala.com/internships/${slug.replace(/-intern$/, "")}-internship/`);
+    const internshalaUrl = new URL(`https://internshala.com/internships/${slug.replace(/-intern.*/, "")}-internship/`);
     links.push({
       portal: "internshala",
-      label: `Internshala (${cleanQuery})`,
+      label: `Internshala (${cleanRoleLabel(cleanQuery)})`,
       url: internshalaUrl.toString(),
     });
-  } else if (isIndia) {
+  } else {
     const naukriUrl = new URL(`https://www.naukri.com/${slug}-jobs`);
-    if (locQuery) {
-      const city = locQuery.split(",")[0]?.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-");
-      if (city && city !== "india") {
-        naukriUrl.pathname = `/${slug}-jobs-in-${city}`;
-      }
+    const city = baseLoc.split(",")[0]?.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    if (city && city !== "india" && city !== "remote") {
+      naukriUrl.pathname = `/${slug}-jobs-in-${city}`;
     }
+    naukriUrl.searchParams.set("jobAge", "30");
     links.push({
       portal: "naukri",
       label: `Naukri (${cleanQuery})`,
       url: naukriUrl.toString(),
     });
-  } else {
-    const wellfoundUrl = new URL(`https://wellfound.com/role/l/${slug}`);
+
+    const founditUrl = new URL("https://www.foundit.in/srp/results");
+    founditUrl.searchParams.set("query", cleanQuery);
+    founditUrl.searchParams.set("locations", locQuery);
     links.push({
-      portal: "wellfound",
-      label: `Wellfound (${cleanQuery})`,
-      url: wellfoundUrl.toString(),
+      portal: "foundit",
+      label: `Foundit India (${cleanQuery})`,
+      url: founditUrl.toString(),
     });
   }
 
+  const glassdoorUrl = new URL("https://www.glassdoor.co.in/Job/jobs.htm");
+  glassdoorUrl.searchParams.set("sc.keyword", cleanQuery);
+  glassdoorUrl.searchParams.set("locKeyword", locQuery);
+  links.push({
+    portal: "glassdoor",
+    label: `Glassdoor India (${cleanQuery})`,
+    url: glassdoorUrl.toString(),
+  });
+
+  links.push({
+    portal: "wellfound",
+    label: `Wellfound India (${cleanQuery})`,
+    url: `https://wellfound.com/role/l/${slug}/india`,
+  });
+
   return links;
+}
+
+function cleanRoleLabel(query: string): string {
+  return query.trim();
 }
 
 function inferExperienceLevelWithUploadedText(
@@ -406,15 +428,18 @@ function inferExperienceLevelWithUploadedText(
 }
 
 function detectLocationFromResume(resume: BuilderResumePayload, uploadedText?: string, explicitLocation?: string): string {
-  if (explicitLocation?.trim()) return explicitLocation.trim();
-  if (resume.personal.location?.trim()) return resume.personal.location.trim();
+  if (explicitLocation?.trim()) {
+    const validated = validateIndiaRequestedLocation(explicitLocation);
+    return validated.valid ? validated.normalizedLocation : "India";
+  }
+  if (resume.personal.location?.trim() && isJobLocationInIndia(resume.personal.location)) {
+    return resume.personal.location.trim();
+  }
   if (uploadedText) {
-    const match = uploadedText.match(
-      /\b(Bengaluru|Bangalore|Hyderabad|Pune|Mumbai|Delhi|Noida|Gurgaon|Gurugram|Chennai|Kolkata|India|San Francisco|New York|Austin|Seattle|London|Berlin|Toronto|Remote)\b/i
-    );
+    const match = uploadedText.match(INDIA_LOCATION_PATTERN);
     if (match?.[1]) return match[1];
   }
-  return "Remote / Global";
+  return "India";
 }
 
 function extractUploadedRoleHint(uploadedText?: string): string {
@@ -845,6 +870,10 @@ export async function fetchLivePublicJobOpenings(input: {
   const locLower = detectedLocation.toLowerCase();
 
   for (const job of combined) {
+    // Only allow jobs located in India (US/global companies hiring in India are allowed; US/other foreign jobs are rejected)
+    if (!isJobLocationInIndia(job.location)) {
+      continue;
+    }
     if (workMode === "onsite" && job.remote && !locLower.includes("remote")) {
       // Keep non-remote postings prioritized if explicitly requesting onsite
       if (!job.location.toLowerCase().includes(locLower.split(",")[0] || "")) {
@@ -904,7 +933,12 @@ export async function fetchLivePublicJobOpenings(input: {
   }
 
   deduped.sort((a, b) => b.score - a.score);
-  return deduped.slice(0, 6).map((entry) => entry.opening);
+  const topCandidates = deduped.slice(0, 10).map((entry) => entry.opening);
+  if (!fetchImpl && env.nodeEnv !== "test" && topCandidates.length > 0) {
+    const liveFlags = await Promise.all(topCandidates.map((op) => isJobPostingLive(op.url, fetch)));
+    return topCandidates.filter((_, idx) => liveFlags[idx]).slice(0, 6);
+  }
+  return topCandidates.slice(0, 6);
 }
 
 export async function suggestRoleAndJobOpeningsTool(input: {
@@ -945,6 +979,9 @@ export async function suggestRoleAndJobOpeningsTool(input: {
 
   const portalSearchLinks = suggestedRoles.flatMap((r) => r.portalLinks).slice(0, 9);
 
+  const explicitLocInvalid =
+    Boolean(input.location?.trim()) && !validateIndiaRequestedLocation(input.location!).valid;
+
   return {
     resumeSource: metadata.sourceType === "uploaded" ? "uploaded" : resume.sourceType,
     ...(metadata.uploadedFileName ? { uploadedFileName: metadata.uploadedFileName } : {}),
@@ -956,9 +993,10 @@ export async function suggestRoleAndJobOpeningsTool(input: {
     liveOpenings,
     portalSearchLinks,
     liveFeedStatus: liveOpenings.length > 0 ? "live" : "offline_or_empty",
-    disclaimer:
-      liveOpenings.length > 0
-        ? "Live openings shown above come directly from public job APIs alongside direct job-board search links tailored to your resume."
-        : "Use the direct job-board search links above (LinkedIn Jobs, Indeed, Naukri/Wellfound/Internshala) to view live openings matching your resume roles and location.",
+    disclaimer: explicitLocInvalid
+      ? "Only job openings located in India (including India offices of US and global companies) are provided. Showing matching roles and live India job-board links instead of non-India locations."
+      : liveOpenings.length > 0
+        ? "Live openings shown above are filtered strictly to jobs located in India (including India offices of US/global companies), alongside direct India job-board links."
+        : "Use the direct India job-board search links above (LinkedIn India, Indeed India, Naukri, Foundit, Glassdoor India, Wellfound/Internshala) to view live openings in India matching your resume.",
   };
 }

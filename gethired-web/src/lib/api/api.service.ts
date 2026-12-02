@@ -569,6 +569,7 @@ export interface AiStreamHandlers {
     actions?: import("@/types/resume").AiNavigationAction[];
     jobSuggestions?: import("@/types/resume").AiJobSuggestions | null;
     jobSearch?: import("@/types/resume").AiJobSearchResult | null;
+    createdAt?: string;
   }) => void;
   onError?: (message: string) => void;
 }

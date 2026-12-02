@@ -4,7 +4,7 @@ import { MockLanguageModelV3 } from "ai/test";
 import { eq } from "drizzle-orm";
 import { ensureDatabase } from "@/db/ensure-schema";
 import { closeDatabase, db } from "@/db";
-import { resumes, users } from "@/db/schema";
+import { aiChatMessages, chatConversations, experiences, projects, resumes, users } from "@/db/schema";
 import {
   applyResumeEditTool,
   ATS_SECTION_WEIGHTS,
@@ -16,6 +16,8 @@ import {
   getPendingProposalsTool,
   getResumeSectionTool,
   getResumeTool,
+  manageResumeSectionTool,
+  moveResumeContentTool,
   normalizeSocialProfileUrl,
   resolveProfileLinkTool,
 } from "./ai-assistant.tool-executor";
@@ -578,14 +580,25 @@ describe("Vercel AI SDK Tool-Calling Resume Agent", () => {
               {
                 id: 901,
                 title: "Senior TypeScript Backend Developer",
-                company_name: "CloudScale Labs",
-                candidate_required_location: "Remote (Worldwide)",
+                company_name: "CloudScale US Inc.",
+                candidate_required_location: "Bengaluru, India",
                 job_type: "full_time",
                 publication_date: "2026-11-28T10:00:00",
                 salary: "$120k - $150k",
                 tags: ["TypeScript", "Node.js", "PostgreSQL"],
                 url: "https://remotive.com/remote-jobs/software-dev/senior-typescript-backend-901",
                 description: "<p>Looking for a Backend Developer skilled in TypeScript, Node.js, and PostgreSQL.</p>",
+              },
+              {
+                id: 903,
+                title: "Senior TypeScript Backend Developer (US Hub)",
+                company_name: "CloudScale US Inc.",
+                candidate_required_location: "San Francisco, CA / United States",
+                job_type: "full_time",
+                publication_date: "2026-11-28T10:00:00",
+                tags: ["TypeScript", "Node.js", "PostgreSQL"],
+                url: "https://remotive.com/remote-jobs/software-dev/us-backend-903",
+                description: "<p>US-based Backend Developer role in San Francisco.</p>",
               },
               {
                 id: 902,
@@ -636,7 +649,8 @@ describe("Vercel AI SDK Tool-Calling Resume Agent", () => {
     expect(result.suggestedRoles[0].roleTitle).toMatch(/Backend/i);
     expect(result.portalSearchLinks.every((p) => p.url.startsWith("https://"))).toBe(true);
     expect(result.liveFeedStatus).toBe("live");
-    expect(result.liveOpenings.some((j) => j.title.includes("Backend Developer"))).toBe(true);
+    expect(result.liveOpenings.some((j) => j.title.includes("Backend Developer") && j.location.includes("Bengaluru"))).toBe(true);
+    expect(result.liveOpenings.some((j) => j.location.includes("San Francisco") || j.location.includes("Berlin"))).toBe(false);
     expect(result.liveOpenings.some((j) => j.title === "Account Executive")).toBe(false);
     expect(result.liveOpenings.every((j) => j.url.startsWith("https://"))).toBe(true);
 
@@ -653,5 +667,528 @@ describe("Vercel AI SDK Tool-Calling Resume Agent", () => {
     expect(offlineChat.message).toMatch(/LinkedIn Jobs/i);
 
     await db.delete(resumes).where(eq(resumes.id, richResume.id));
+  });
+
+  it("supports adding/removing sub-bullets under existing items, section reordering, and cross-section moves", async () => {
+    const [moveResume] = await db
+      .insert(resumes)
+      .values({
+        userId,
+        name: "Section Move & Sub-Bullet Resume",
+        template: "modern",
+        sectionOrder: ["personal", "summary", "experience", "internships", "education", "skills", "projects"],
+        customSections: [
+          {
+            id: "volunteer",
+            title: "Volunteer Experience",
+            content: "",
+            items: ["Mentored first-year students in web development"],
+          },
+        ],
+      })
+      .returning();
+
+    const [workRow] = await db
+      .insert(experiences)
+      .values({
+        resumeId: moveResume.id,
+        jobTitle: "Backend Engineer",
+        company: "CoreStack",
+        employmentType: "Full-time",
+        bulletPoints: ["Built REST APIs in TypeScript"],
+        description: "Built REST APIs in TypeScript",
+        displayOrder: 0,
+      })
+      .returning();
+
+    await db.insert(experiences).values({
+      resumeId: moveResume.id,
+      jobTitle: "Software Intern",
+      company: "StartUp Labs",
+      employmentType: "Internship",
+      bulletPoints: ["Automated nightly test suite"],
+      description: "Automated nightly test suite",
+      displayOrder: 1,
+    });
+
+    await db.insert(projects).values({
+      resumeId: moveResume.id,
+      name: "AI Job Tracker",
+      technologies: "TypeScript, PostgreSQL",
+      bulletPoints: ["Indexed 500+ job feeds with Redis caching"],
+      description: "Indexed 500+ job feeds with Redis caching",
+      displayOrder: 0,
+    });
+
+    // 1. Add a sub-bullet under an existing experience using addBullets (must preserve existing bullets)
+    const addBulletProp = await createEditProposalTool({
+      resumeId: moveResume.id,
+      userId,
+      section: "experience",
+      operation: "update",
+      targetId: "Backend Engineer",
+      proposedData: { addBullets: ["Reduced database query latency by 35% with composite indexes"] },
+      explanation: "Add performance sub-bullet under Backend Engineer",
+    });
+    const afterBullet = await applyResumeEditTool({
+      resumeId: moveResume.id,
+      proposalId: addBulletProp.proposalId,
+      userId,
+      approvedByUser: true,
+    });
+    const updatedExp = afterBullet.builder.experience.find((e) => e.id === workRow.id);
+    expect(updatedExp?.bullets).toEqual([
+      "Built REST APIs in TypeScript",
+      "Reduced database query latency by 35% with composite indexes",
+    ]);
+
+    // 2. Add a bullet under customSections (Volunteer) using operation: "add" + targetId
+    const customBulletProp = await createEditProposalTool({
+      resumeId: moveResume.id,
+      userId,
+      section: "customSections",
+      operation: "add",
+      targetId: "Volunteer Experience",
+      proposedData: { items: ["Coordinated campus hackathon with 120 participants"] },
+      explanation: "Add second bullet under Volunteer Experience",
+    });
+    const afterCustom = await applyResumeEditTool({
+      resumeId: moveResume.id,
+      proposalId: customBulletProp.proposalId,
+      userId,
+      approvedByUser: true,
+    });
+    expect(afterCustom.builder.customSections[0].items).toEqual([
+      "Mentored first-year students in web development",
+      "Coordinated campus hackathon with 120 participants",
+    ]);
+
+    // 3. Reorder entire section: move Projects above Work Experience
+    const reorderRes = await moveResumeContentTool({
+      resumeId: moveResume.id,
+      userId,
+      sourceSection: "projects",
+      destinationSection: "experience",
+      relativePosition: "before",
+    });
+    expect(reorderRes.moved).toBe(true);
+    expect(reorderRes.mode).toBe("reorder_section");
+    expect(reorderRes.proposals).toHaveLength(1);
+    const afterReorder = await applyResumeEditTool({
+      resumeId: moveResume.id,
+      proposalId: reorderRes.proposals[0].proposalId,
+      userId,
+      approvedByUser: true,
+    });
+    const projIdx = afterReorder.builder.sectionOrder.indexOf("projects");
+    const expIdx = afterReorder.builder.sectionOrder.indexOf("experience");
+    expect(projIdx).toBeGreaterThan(-1);
+    expect(projIdx).toBeLessThan(expIdx);
+
+    // 4. Move an internship ("Software Intern" at StartUp Labs) into Work Experience with sticky Full-time classification
+    const moveItemRes = await moveResumeContentTool({
+      resumeId: moveResume.id,
+      userId,
+      sourceSection: "internships",
+      sourceTargetId: "Software Intern",
+      destinationSection: "experience",
+    });
+    expect(moveItemRes.moved).toBe(true);
+    expect(moveItemRes.mode).toBe("move_item");
+    expect(moveItemRes.proposals).toHaveLength(2);
+    let latestState = afterReorder;
+    for (const p of moveItemRes.proposals) {
+      latestState = await applyResumeEditTool({
+        resumeId: moveResume.id,
+        proposalId: p.proposalId,
+        userId,
+        approvedByUser: true,
+        force: true,
+      });
+    }
+    const movedInternRole = latestState.builder.experience.find((e) => e.company === "StartUp Labs");
+    expect(movedInternRole).toBeDefined();
+    expect(movedInternRole?.employmentType).toBe("Full-time");
+
+    // 5. Move a single bullet from AI Job Tracker project to Backend Engineer experience
+    const moveBulletRes = await moveResumeContentTool({
+      resumeId: moveResume.id,
+      userId,
+      sourceSection: "projects",
+      sourceTargetId: "AI Job Tracker",
+      destinationSection: "experience",
+      destinationTargetId: "CoreStack",
+      bulletText: "Redis caching",
+    });
+    expect(moveBulletRes.moved).toBe(true);
+    expect(moveBulletRes.mode).toBe("move_bullet");
+    for (const p of moveBulletRes.proposals) {
+      latestState = await applyResumeEditTool({
+        resumeId: moveResume.id,
+        proposalId: p.proposalId,
+        userId,
+        approvedByUser: true,
+        force: true,
+      });
+    }
+    const expAfterBulletMove = latestState.builder.experience.find((e) => e.company === "CoreStack");
+    const projAfterBulletMove = latestState.builder.projects.find((p) => p.title === "AI Job Tracker");
+    expect(expAfterBulletMove?.bullets).toContain("Indexed 500+ job feeds with Redis caching");
+    expect(projAfterBulletMove?.bullets).not.toContain("Indexed 500+ job feeds with Redis caching");
+
+    await db.delete(resumes).where(eq(resumes.id, moveResume.id));
+  });
+
+  it("does not leave dangling user messages on failed turns and isolates new/next-day queries from stale prompts", async () => {
+    const [chatResume] = await db
+      .insert(resumes)
+      .values({
+        userId,
+        name: "Session Isolation Resume",
+        template: "modern",
+        professionalSummary: "Python & TypeScript engineer.",
+        sectionOrder: ["personal", "summary", "experience", "skills", "projects"],
+      })
+      .returning();
+
+    const [conv] = await db
+      .insert(chatConversations)
+      .values({ resumeId: chatResume.id, userId, title: "Multi-day Chat" })
+      .returning();
+
+    // Seed yesterday's completed pair + two stale orphaned failed user rows
+    const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    await db.insert(aiChatMessages).values([
+      {
+        conversationId: conv.id,
+        resumeId: chatResume.id,
+        userId,
+        role: "user",
+        message: "Show me jobs",
+        createdAt: new Date(yesterday.getTime() - 2000),
+      },
+      {
+        conversationId: conv.id,
+        resumeId: chatResume.id,
+        userId,
+        role: "assistant",
+        message: "Which city should I search in?",
+        createdAt: new Date(yesterday.getTime() - 1000),
+      },
+      {
+        conversationId: conv.id,
+        resumeId: chatResume.id,
+        userId,
+        role: "user",
+        message: "software engineer",
+        createdAt: new Date(yesterday.getTime() - 500),
+      },
+      {
+        conversationId: conv.id,
+        resumeId: chatResume.id,
+        userId,
+        role: "user",
+        message: "showw",
+        createdAt: yesterday,
+      },
+    ]);
+
+    // 1. A failed turn must NOT insert a new orphan user message row
+    const errModel = new MockLanguageModelV3({
+      doStream: async () => {
+        throw new Error("Simulated timeout");
+      },
+    });
+    await expect(
+      streamAssistantChat({
+        resumeId: chatResume.id,
+        userId,
+        conversationId: conv.id,
+        message: "unanswered test query",
+        modelOverride: errModel,
+        onEvent: () => undefined,
+      })
+    ).rejects.toThrow("Simulated timeout");
+
+    const rowsAfterFailure = await db
+      .select()
+      .from(aiChatMessages)
+      .where(eq(aiChatMessages.conversationId, conv.id));
+    expect(rowsAfterFailure.some((r) => r.message === "unanswered test query")).toBe(false);
+
+    // 2. Sending "hey" strips stale history so the model answers ONLY "hey", never "software engineer"
+    let capturedPromptMessages = 0;
+    let capturedLastPromptText = "";
+    const greetingModel = new MockLanguageModelV3({
+      doStream: async ({ prompt }) => {
+        capturedPromptMessages = prompt.filter((p) => p.role !== "system").length;
+        const last = prompt[prompt.length - 1];
+        capturedLastPromptText = JSON.stringify(last);
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: "text-start", id: "t-1" },
+              { type: "text-delta", id: "t-1", delta: "Hi! I'm Rimo. How can I help with your resume today?" },
+              { type: "text-end", id: "t-1" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: {
+                  inputTokens: { total: 20, noCache: 20, cacheRead: 0, cacheWrite: 0 },
+                  outputTokens: { total: 15, text: 15, reasoning: 0 },
+                },
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    const greetRes = await streamAssistantChat({
+      resumeId: chatResume.id,
+      userId,
+      conversationId: conv.id,
+      message: "hey",
+      modelOverride: greetingModel,
+      onEvent: () => undefined,
+    });
+    expect(greetRes.message).toMatch(/Rimo/i);
+    expect(capturedPromptMessages).toBe(1);
+    expect(capturedLastPromptText).not.toContain("software engineer");
+
+    // 3. Follow-up next-day resume question includes yesterday's clean pair + new-day header, excluding orphan "showw"
+    let nextDayPromptText = "";
+    const atsModel = new MockLanguageModelV3({
+      doStream: async ({ prompt }) => {
+        nextDayPromptText = JSON.stringify(prompt);
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: "text-start", id: "t-2" },
+              { type: "text-delta", id: "t-2", delta: "Starting fresh today — what would you like to update?" },
+              { type: "text-end", id: "t-2" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: {
+                  inputTokens: { total: 20, noCache: 20, cacheRead: 0, cacheWrite: 0 },
+                  outputTokens: { total: 15, text: 15, reasoning: 0 },
+                },
+              },
+            ],
+          }),
+        };
+      },
+    });
+    await streamAssistantChat({
+      resumeId: chatResume.id,
+      userId,
+      conversationId: conv.id,
+      message: "What is my summary?",
+      modelOverride: atsModel,
+      onEvent: () => undefined,
+    });
+    expect(nextDayPromptText).not.toContain("showw");
+    expect(nextDayPromptText).not.toContain("software engineer");
+
+    await db.delete(resumes).where(eq(resumes.id, chatResume.id));
+  });
+
+  it("adds, hides, shows, and removes whole standard and custom resume sections", async () => {
+    const [secResume] = await db
+      .insert(resumes)
+      .values({
+        userId,
+        name: "Section Lifecycle Resume",
+        template: "modern",
+        sectionOrder: ["personal", "summary", "experience", "education", "skills", "projects"],
+        hiddenSections: [],
+      })
+      .returning();
+
+    await db.insert(projects).values({
+      resumeId: secResume.id,
+      name: "CloudMonitor",
+      technologies: "Go, Docker",
+      bulletPoints: ["Built Prometheus exporter"],
+      description: "Built Prometheus exporter",
+      displayOrder: 0,
+    });
+
+    // 1. Add a custom section ("Hackathons") with items
+    const addHackRes = await manageResumeSectionTool({
+      resumeId: secResume.id,
+      userId,
+      action: "add",
+      sectionName: "Hackathons",
+      items: ["Winner — Smart India Hackathon 2025"],
+    });
+    expect(addHackRes.success).toBe(true);
+    expect(addHackRes.proposals).toHaveLength(1);
+    const afterHackAdd = await applyResumeEditTool({
+      resumeId: secResume.id,
+      proposalId: addHackRes.proposals[0].proposalId,
+      userId,
+      approvedByUser: true,
+    });
+    expect(afterHackAdd.builder.customSections.some((c) => c.title === "Hackathons")).toBe(true);
+    expect(afterHackAdd.builder.sectionOrder).toContain(afterHackAdd.builder.customSections[0].id);
+
+    // 2. Add a built-in optional section ("Certifications") without initial items
+    const addCertRes = await manageResumeSectionTool({
+      resumeId: secResume.id,
+      userId,
+      action: "add",
+      sectionName: "Certifications",
+    });
+    expect(addCertRes.success).toBe(true);
+    const afterCertAdd = await applyResumeEditTool({
+      resumeId: secResume.id,
+      proposalId: addCertRes.proposals[0].proposalId,
+      userId,
+      approvedByUser: true,
+    });
+    expect(afterCertAdd.builder.sectionOrder).toContain("certifications");
+
+    // 3. Hide & Show an existing section ("Certifications")
+    const hideCertRes = await manageResumeSectionTool({
+      resumeId: secResume.id,
+      userId,
+      action: "hide",
+      sectionName: "Certifications",
+    });
+    const afterHide = await applyResumeEditTool({
+      resumeId: secResume.id,
+      proposalId: hideCertRes.proposals[0].proposalId,
+      userId,
+      approvedByUser: true,
+    });
+    expect(afterHide.builder.hiddenSections).toContain("certifications");
+
+    const showCertRes = await manageResumeSectionTool({
+      resumeId: secResume.id,
+      userId,
+      action: "show",
+      sectionName: "Certifications",
+    });
+    const afterShow = await applyResumeEditTool({
+      resumeId: secResume.id,
+      proposalId: showCertRes.proposals[0].proposalId,
+      userId,
+      approvedByUser: true,
+    });
+    expect(afterShow.builder.hiddenSections).not.toContain("certifications");
+
+    // 4. Remove the custom section ("Hackathons") and built-in section ("Projects")
+    const rmHackRes = await manageResumeSectionTool({
+      resumeId: secResume.id,
+      userId,
+      action: "remove",
+      sectionName: "Hackathons",
+    });
+    expect(rmHackRes.success).toBe(true);
+    const afterRmHack = await applyResumeEditTool({
+      resumeId: secResume.id,
+      proposalId: rmHackRes.proposals[0].proposalId,
+      userId,
+      approvedByUser: true,
+    });
+    expect(afterRmHack.builder.customSections).toEqual([]);
+
+    const rmProjRes = await manageResumeSectionTool({
+      resumeId: secResume.id,
+      userId,
+      action: "remove",
+      sectionName: "Projects",
+    });
+    expect(rmProjRes.success).toBe(true);
+    const afterRmProj = await applyResumeEditTool({
+      resumeId: secResume.id,
+      proposalId: rmProjRes.proposals[0].proposalId,
+      userId,
+      approvedByUser: true,
+    });
+    expect(afterRmProj.builder.projects).toEqual([]);
+    expect(afterRmProj.builder.sectionOrder).not.toContain("projects");
+
+    await db.delete(resumes).where(eq(resumes.id, secResume.id));
+  });
+
+  it("supports swapping two sections, moving a section up/down, and rearranging complete sectionOrder", async () => {
+    const [swapResume] = await db
+      .insert(resumes)
+      .values({
+        userId,
+        name: "Section Swap Test",
+        template: "modern",
+        professionalSummary: "Software Engineer",
+        sectionOrder: ["personal", "summary", "experience", "skills", "projects"],
+      })
+      .returning();
+
+    const swapRes = await moveResumeContentTool({
+      resumeId: swapResume.id,
+      userId,
+      sourceSection: "Projects",
+      destinationSection: "Work Experience",
+      relativePosition: "swap",
+    });
+    expect(swapRes.moved).toBe(true);
+    expect(swapRes.mode).toBe("swap_sections");
+    expect(swapRes.proposals).toHaveLength(1);
+    expect(swapRes.proposals[0].section).toBe("sectionOrder");
+    expect(swapRes.proposals[0].proposedContent).toEqual([
+      "personal",
+      "summary",
+      "projects",
+      "skills",
+      "experience",
+    ]);
+
+    const afterSwap = await applyResumeEditTool({
+      resumeId: swapResume.id,
+      proposalId: swapRes.proposals[0].proposalId,
+      userId,
+      approvedByUser: true,
+    });
+    expect(afterSwap.builder.sectionOrder).toEqual([
+      "personal",
+      "summary",
+      "projects",
+      "skills",
+      "experience",
+    ]);
+
+    const upRes = await moveResumeContentTool({
+      resumeId: swapResume.id,
+      userId,
+      sourceSection: "Skills",
+      relativePosition: "up",
+    });
+    expect(upRes.moved).toBe(true);
+    expect(upRes.proposals[0].proposedContent).toEqual([
+      "personal",
+      "summary",
+      "skills",
+      "projects",
+      "experience",
+    ]);
+
+    const rearrangeRes = await moveResumeContentTool({
+      resumeId: swapResume.id,
+      userId,
+      sourceSection: "sectionOrder",
+      newSectionOrder: ["personal", "summary", "experience", "projects", "skills"],
+    });
+    expect(rearrangeRes.moved).toBe(true);
+    expect(rearrangeRes.proposals[0].proposedContent).toEqual([
+      "personal",
+      "summary",
+      "experience",
+      "projects",
+      "skills",
+    ]);
+
+    await db.delete(resumes).where(eq(resumes.id, swapResume.id));
   });
 });

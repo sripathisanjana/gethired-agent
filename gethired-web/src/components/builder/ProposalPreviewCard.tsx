@@ -2,8 +2,8 @@
 
 import React, { useRef, useState } from "react";
 import { Check, CheckCircle2, FileDiff, Loader2, X, XCircle } from "lucide-react";
-import { DEFAULT_SECTION_TITLES, type AiProposal } from "@/types/resume";
-import { describeProposalChanges, formatProposalPreviewValue } from "./proposal-format";
+import type { AiProposal } from "@/types/resume";
+import { describeProposalChanges, formatProposalBoxContent, formatProposalSectionLabel } from "./proposal-format";
 
 interface ProposalPreviewCardProps {
   proposal: AiProposal;
@@ -16,9 +16,7 @@ export function ProposalPreviewCard({ proposal, onApply, onReject }: ProposalPre
   const [hasConflict, setHasConflict] = useState(false);
   const submittingRef = useRef(false);
 
-  const sectionLabel =
-    DEFAULT_SECTION_TITLES[proposal.section] ||
-    (proposal.section === "template" ? "Resume Template" : proposal.section);
+  const sectionLabel = formatProposalSectionLabel(proposal);
   const exactChanges = describeProposalChanges(proposal);
 
   const handleApply = async (force = false) => {
@@ -116,20 +114,26 @@ export function ProposalPreviewCard({ proposal, onApply, onReject }: ProposalPre
 
       <div className="mt-3 grid grid-cols-1 gap-2.5 @[500px]:grid-cols-2">
         <div className="rounded-lg border border-rose-200/70 bg-rose-50/40 p-3">
-          <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-rose-700">
-            Original Content
+          <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px] font-bold uppercase tracking-wider text-rose-700">
+            <span>Original Content</span>
+            <span className="rounded bg-rose-100/90 px-1.5 py-0.5 text-[9px] font-semibold normal-case tracking-normal text-rose-800">
+              {sectionLabel}
+            </span>
           </div>
           <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-slate-700">
-            {formatProposalPreviewValue(proposal.existingContent)}
+            {formatProposalBoxContent(proposal, "before")}
           </pre>
         </div>
 
         <div className="rounded-lg border border-emerald-200/80 bg-emerald-50/50 p-3">
-          <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-emerald-700">
-            Proposed Content
+          <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px] font-bold uppercase tracking-wider text-emerald-700">
+            <span>Changed Content</span>
+            <span className="rounded bg-emerald-100/90 px-1.5 py-0.5 text-[9px] font-semibold normal-case tracking-normal text-emerald-800">
+              {sectionLabel}
+            </span>
           </div>
           <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-slate-900">
-            {formatProposalPreviewValue(proposal.proposedContent)}
+            {formatProposalBoxContent(proposal, "after")}
           </pre>
         </div>
       </div>

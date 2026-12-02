@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { describeProposalChanges, formatProposalPreviewValue } from "./proposal-format";
+import {
+  describeProposalChanges,
+  formatProposalBoxContent,
+  formatProposalPreviewValue,
+  formatProposalSectionLabel,
+} from "./proposal-format";
 
 describe("formatProposalPreviewValue", () => {
   it("formats every structured resume section in human-readable form without raw JSON", () => {
@@ -82,5 +87,74 @@ describe("formatProposalPreviewValue", () => {
       kind: "removed",
     });
     expect(projectRemoveDiffs[0].before).toContain("Legacy Blog");
+  });
+
+  it("resolves human-readable section names for custom/built-in diffs and formats Original/Changed content boxes", () => {
+    expect(
+      formatProposalSectionLabel({
+        section: "customSections",
+        existingContent: { id: "custom-1", title: "Hackathons", items: ["SIH 2025 Winner"] },
+        proposedContent: null,
+      })
+    ).toBe("Hackathons");
+
+    expect(
+      formatProposalSectionLabel({
+        section: "customSections",
+        existingContent: [{ id: "c1", title: "Volunteer" }],
+        proposedContent: [
+          { id: "c1", title: "Volunteer" },
+          { id: "custom-2", title: "Open Source", items: ["Maintainer"] },
+        ],
+      })
+    ).toBe("Open Source");
+
+    expect(formatProposalSectionLabel({ section: "experience" })).toBe("Work Experience");
+    expect(formatProposalSectionLabel({ section: "sectionOrder" })).toBe("Section Order");
+
+    const orderBefore = formatProposalBoxContent(
+      {
+        section: "sectionOrder",
+        operation: "update",
+        existingContent: ["personal", "summary", "experience", "projects"],
+        proposedContent: ["personal", "summary", "projects", "experience"],
+      },
+      "before"
+    );
+    const orderAfter = formatProposalBoxContent(
+      {
+        section: "sectionOrder",
+        operation: "update",
+        existingContent: ["personal", "summary", "experience", "projects"],
+        proposedContent: ["personal", "summary", "projects", "experience"],
+      },
+      "after"
+    );
+    expect(orderBefore).toBe("1. Professional Summary\n2. Work Experience\n3. Projects");
+    expect(orderAfter).toBe("1. Professional Summary\n2. Projects\n3. Work Experience");
+
+    const removedSectionAfter = formatProposalBoxContent(
+      {
+        section: "projects",
+        operation: "remove",
+        existingContent: [{ id: "p1", title: "StreamFlow" }],
+        proposedContent: [],
+        explanation: 'Removed the "Projects" section from your resume.',
+      },
+      "after"
+    );
+    expect(removedSectionAfter).toBe("— (Section removed)");
+
+    const customRemoveDiff = describeProposalChanges({
+      section: "customSections",
+      operation: "remove",
+      existingContent: { id: "custom-1", title: "Hackathons", items: ["SIH 2025 Winner"] },
+      proposedContent: null,
+      explanation: 'Removed the "Hackathons" section from the resume.',
+    });
+    expect(customRemoveDiff[0]).toMatchObject({
+      label: "Removed Section (Hackathons)",
+      kind: "removed",
+    });
   });
 });

@@ -17,6 +17,7 @@ export const SUPPORTED_SECTIONS = [
   "interests",
   "references",
   "customSections",
+  "sectionOrder",
   "template",
   "theme",
 ] as const;
@@ -59,21 +60,22 @@ export const ALLOWED_TEMPLATE_IDS = [
 
 export const ALLOWED_SECTION_FIELDS: Record<SupportedSection, readonly string[]> = {
   personal: ["fullName", "jobTitle", "email", "phone", "location", "website", "linkedin", "github"],
-  summary: ["summary"],
-  skills: ["skills", "name", "category", "groupName", "add", "remove", "groups"],
-  experience: ["jobTitle", "company", "location", "startDate", "endDate", "isCurrent", "employmentType", "description", "bullets"],
-  internships: ["jobTitle", "company", "location", "startDate", "endDate", "isCurrent", "description", "bullets"],
-  education: ["institution", "degree", "fieldOfStudy", "startDate", "endDate", "isCurrent", "details"],
-  projects: ["title", "role", "link", "startDate", "endDate", "isOngoing", "description", "bullets", "technologies"],
-  certifications: ["name", "issuer", "date", "link"],
-  languages: ["language", "proficiency"],
-  achievements: ["title", "date", "description"],
-  publications: ["title", "content", "items"],
-  volunteer: ["title", "content", "items"],
-  leadership: ["title", "content", "items"],
-  interests: ["interests"],
-  references: ["name", "jobTitle", "company", "email", "phone"],
-  customSections: ["id", "title", "content", "items"],
+  summary: ["summary", "wholeSection"],
+  skills: ["skills", "name", "category", "groupName", "add", "remove", "groups", "wholeSection"],
+  experience: ["jobTitle", "company", "location", "startDate", "endDate", "isCurrent", "employmentType", "description", "bullets", "addBullets", "appendBullets", "newBullet", "removeBullets", "bulletIndex", "wholeSection"],
+  internships: ["jobTitle", "company", "location", "startDate", "endDate", "isCurrent", "description", "bullets", "addBullets", "appendBullets", "newBullet", "removeBullets", "bulletIndex", "wholeSection"],
+  education: ["institution", "degree", "fieldOfStudy", "startDate", "endDate", "isCurrent", "details", "addDetails", "bullets", "addBullets", "appendBullets", "newBullet", "removeBullets", "bulletIndex", "wholeSection"],
+  projects: ["title", "role", "link", "startDate", "endDate", "isOngoing", "description", "bullets", "addBullets", "appendBullets", "newBullet", "removeBullets", "bulletIndex", "technologies", "wholeSection"],
+  certifications: ["name", "issuer", "date", "link", "wholeSection"],
+  languages: ["language", "proficiency", "wholeSection"],
+  achievements: ["title", "date", "description", "wholeSection"],
+  publications: ["title", "content", "items", "addItems", "removeItems", "bullets", "addBullets", "appendBullets", "newBullet", "removeBullets", "bulletIndex", "wholeSection"],
+  volunteer: ["title", "content", "items", "addItems", "removeItems", "bullets", "addBullets", "appendBullets", "newBullet", "removeBullets", "bulletIndex", "wholeSection"],
+  leadership: ["title", "content", "items", "addItems", "removeItems", "bullets", "addBullets", "appendBullets", "newBullet", "removeBullets", "bulletIndex", "wholeSection"],
+  interests: ["interests", "wholeSection"],
+  references: ["name", "jobTitle", "company", "email", "phone", "wholeSection"],
+  customSections: ["id", "title", "content", "items", "addItems", "removeItems", "bullets", "addBullets", "appendBullets", "newBullet", "removeBullets", "bulletIndex", "wholeSection"],
+  sectionOrder: ["order", "sectionOrder", "sections", "swapSections", "addSection", "removeSection", "hideSection", "showSection", "hiddenSections", "position", "anchorSection"],
   template: ["templateId"],
   theme: [
     "primaryColor",
@@ -133,6 +135,11 @@ const SECTION_ALIASES: Record<string, SupportedSection> = {
   customsections: "customSections",
   custom_sections: "customSections",
   custom: "customSections",
+  sectionorder: "sectionOrder",
+  section_order: "sectionOrder",
+  order: "sectionOrder",
+  layout: "sectionOrder",
+  sections: "sectionOrder",
   template: "template",
   theme: "theme",
   style: "theme",
@@ -376,6 +383,28 @@ export function sanitizeProposedPayload(
   }
   if (section === "theme") {
     return normalizeThemePayload(cleaned);
+  }
+  if (section === "sectionOrder") {
+    const rawSwap = cleaned.swapSections;
+    if (Array.isArray(rawSwap)) {
+      const pair = rawSwap.map((item) => (typeof item === "string" ? item.trim() : "")).filter(Boolean);
+      if (pair.length !== 2) {
+        throw new Error("swapSections must contain exactly two section names.");
+      }
+      cleaned.swapSections = pair;
+    }
+    const rawOrder = cleaned.sectionOrder ?? cleaned.order ?? cleaned.sections;
+    if (Array.isArray(rawOrder)) {
+      const normalized = rawOrder
+        .map((item) => (typeof item === "string" ? item.trim() : ""))
+        .filter(Boolean);
+      if (normalized.length === 0) {
+        throw new Error("sectionOrder must contain at least one section name.");
+      }
+      return cleaned.swapSections
+        ? { sectionOrder: normalized, swapSections: cleaned.swapSections }
+        : { sectionOrder: normalized };
+    }
   }
   return cleaned;
 }

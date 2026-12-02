@@ -2,10 +2,10 @@
 
 import React from "react";
 import ReactMarkdown from "react-markdown";
-import { sanitizeBrTags } from "./chat-markdown";
+import { normalizeTablesToLists, sanitizeBrTags } from "./chat-markdown";
 
 export function ChatMarkdown({ content }: { content: string }) {
-  const normalized = sanitizeBrTags(content || "");
+  const normalized = normalizeTablesToLists(sanitizeBrTags(content || ""));
   if (!normalized) {
     return <span>{content}</span>;
   }

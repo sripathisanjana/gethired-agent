@@ -248,7 +248,7 @@ export interface AiNavigationAction {
 }
 
 export interface JobPortalSearchLink {
-  portal: "linkedin" | "indeed" | "naukri" | "wellfound" | "internshala";
+  portal: "linkedin" | "indeed" | "naukri" | "glassdoor" | "foundit" | "wellfound" | "internshala";
   label: string;
   url: string;
 }
@@ -298,15 +298,17 @@ export interface NormalizedJobListing {
   location: string;
   posted_at: string | null;
   apply_link: string;
+  source?: string;
 }
 
 export interface AiJobSearchResult {
   role: string;
   location: string;
   jobs: NormalizedJobListing[];
+  portal_links?: JobPortalSearchLink[];
   next_page_token: string | null;
   cached: boolean;
-  error?: "MISSING_API_KEY" | "INVALID_API_KEY" | "RATE_LIMIT_REACHED" | "NETWORK_ERROR" | "NO_RESULTS";
+  error?: "MISSING_API_KEY" | "INVALID_API_KEY" | "RATE_LIMIT_REACHED" | "NETWORK_ERROR" | "NO_RESULTS" | "LOCATION_NOT_SUPPORTED";
   message: string;
 }
 

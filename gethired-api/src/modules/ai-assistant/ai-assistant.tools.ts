@@ -15,7 +15,9 @@ import {
   getProposalTool,
   getResumeSectionTool,
   getResumeTool,
+  manageResumeSectionTool,
   mapProposalRow,
+  moveResumeContentTool,
   normalizeSocialProfileUrl,
   proposeResumeEditTool,
   rejectResumeEditTool,
@@ -49,7 +51,9 @@ export {
   getProposalTool,
   getResumeSectionTool,
   getResumeTool,
+  manageResumeSectionTool,
   mapProposalRow,
+  moveResumeContentTool,
   normalizeSocialProfileUrl,
   proposeResumeEditTool,
   rejectResumeEditTool,
@@ -84,7 +88,7 @@ export function buildVercelAiToolset(context: {
 
     create_edit_proposal: tool({
       description:
-        "Create a pending structured resume edit proposal for explicit user approval. Does NOT modify the saved resume. ALWAYS use operation: 'add' when adding new skills, experience, projects, education, certifications, or achievements so existing entries are never dropped. Only use 'remove' for deletions or 'replace' when overwriting an entire section. Never invent facts.",
+        "Create a pending structured resume edit proposal for explicit user approval. Does NOT modify the saved resume. To add a bullet point or sub-detail UNDER an existing experience, internship, project, education, or custom section item, pass targetId (item id, exp_1/proj_1, or role/project title) and put new bullets in addBullets (or addDetails for education, addItems for customSections) using operation: 'update' (or 'add' with targetId) so existing bullets are preserved. Use operation: 'add' without targetId ONLY when creating a brand new entry. Use section: 'sectionOrder' with { sectionOrder: [...] } to reorder sections. Never invent facts.",
       inputSchema: z.object({
         section: z.enum(SUPPORTED_SECTIONS),
         operation: z.enum(SUPPORTED_OPERATIONS),
@@ -92,11 +96,11 @@ export function buildVercelAiToolset(context: {
           .string()
           .nullable()
           .optional()
-          .describe("Existing entry id (or exp_1/proj_1) when updating or removing an item"),
+          .describe("Existing entry id, prefix_N (exp_1/proj_1/intern_1/edu_1), or title/company when updating, adding bullets under, or removing an item"),
         proposedData: z
           .record(z.string(), z.unknown())
           .describe(
-            "Structured fields for the section: skills -> { skills: string[], category?: string }; summary -> { summary: string }; personal -> { fullName, jobTitle, email, phone, location, linkedin, github, website }; experience/internships -> { jobTitle, company, location?, startDate?, endDate?, isCurrent?, bullets: string[] }; projects -> { title, role?, link?, technologies: string[], bullets: string[] }; education -> { institution, degree, fieldOfStudy?, startDate?, endDate?, details? }; theme -> { headingColor?, primaryColor?, nameColor?, textColor?, headingFont?, fontFamily?, fontSize?, lineHeight?, sectionSpacing?, margin? }; template -> { templateId }"
+            "Structured fields for the section: skills -> { skills: string[], category?: string }; summary -> { summary: string }; personal -> { fullName, jobTitle, email, phone, location, linkedin, github, website }; experience/internships -> { jobTitle?, company?, location?, startDate?, endDate?, isCurrent?, employmentType?, bullets?: string[], addBullets?: string[], removeBullets?: string[] }; projects -> { title?, role?, link?, technologies?: string[], bullets?: string[], addBullets?: string[], removeBullets?: string[] }; education -> { institution?, degree?, fieldOfStudy?, startDate?, endDate?, details?, addDetails?: string[] }; customSections/publications/volunteer/leadership -> { id?, title?, content?, items?: string[], addItems?: string[], addBullets?: string[], removeBullets?: string[] }; sectionOrder -> { sectionOrder: string[] }; theme -> { headingColor?, primaryColor?, nameColor?, textColor?, headingFont?, fontFamily?, fontSize?, lineHeight?, sectionSpacing?, margin? }; template -> { templateId }"
           ),
         explanation: z.string().min(1).max(1500).describe("Clear explanation of what changes and why"),
       }),
@@ -224,7 +228,7 @@ export function buildVercelAiToolset(context: {
     }),
     suggest_roles_and_openings: tool({
       description:
-        "Analyze the user's uploaded or built resume to suggest the best-fitting job roles, matching skills, growth gaps, verified live public job openings, and direct job-board search links. Never modifies the resume.",
+        "Analyze the user's uploaded or built resume to suggest the best-fitting job roles, matching skills, growth gaps, verified live public job openings located strictly in India (including India offices of US/global companies), and direct India job-board search links. Never includes US or other non-India job locations, and never modifies the resume.",
       inputSchema: z.object({
         preferredRole: z
           .string()
@@ -235,7 +239,7 @@ export function buildVercelAiToolset(context: {
           .string()
           .max(120)
           .optional()
-          .describe("Optional city, country, or Remote preference requested by the user"),
+          .describe("Optional Indian city or 'India' (non-India locations are excluded)"),
         workMode: z
           .enum(["any", "remote", "onsite", "hybrid"])
           .optional()
@@ -252,7 +256,7 @@ export function buildVercelAiToolset(context: {
     }),
     search_jobs: tool({
       description:
-        "Search live job openings using Google Jobs (SerpApi) when the user asks for job listings for a role (e.g. 'show me Python developer jobs', 'jobs for data analyst in Hyderabad', 'openings for my role'). Requires BOTH role and location. If location was not given (and user did not say 'anywhere'), ask 'Which city should I search in?' before calling this tool. Use 'India' if user says 'anywhere'.",
+        "Search live job openings located STRICTLY in India (including Indian offices/roles of US-based and global companies). Rejects US or non-India locations. Use when the user asks for job listings for a role (e.g. 'show me Python developer jobs', 'jobs for data analyst in Hyderabad', 'openings for my role'). Requires BOTH role and an India city/location. If location was not given (and user did not say 'anywhere'), ask 'Which city should I search in?' before calling this tool. Use 'India' if user says 'anywhere'.",
       inputSchema: z.object({
         role: z.string().trim().min(1).max(120).describe("Job role or title to search for"),
         location: z
@@ -260,7 +264,7 @@ export function buildVercelAiToolset(context: {
           .trim()
           .min(1)
           .max(120)
-          .describe("City or location to search in (use 'India' if user said 'anywhere')"),
+          .describe("Indian city or 'India' (use 'India' if user said 'anywhere'; do not search US/foreign cities)"),
         next_page_token: z
           .string()
           .optional()
@@ -268,6 +272,106 @@ export function buildVercelAiToolset(context: {
       }),
       execute: async ({ role, location, next_page_token }) =>
         searchJobs(role, location, next_page_token),
+    }),
+
+    move_resume_content: tool({
+      description:
+        "Reorder, swap, or rearrange resume sections (before/after another section, swap two sections, move up/down, top/bottom, or explicit sectionOrder), move an entry/item from one section to another (e.g. internships <-> experience, projects -> experience, certifications -> achievements, customSections), or move a bullet point between items/sections. Stages pending proposals for explicit user approval without losing existing facts.",
+      inputSchema: z.object({
+        sourceSection: z
+          .string()
+          .min(1)
+          .describe("Source section name or custom section title (e.g. projects, internships, experience, skills, volunteer, sectionOrder)"),
+        sourceTargetId: z
+          .string()
+          .nullable()
+          .optional()
+          .describe("Optional item id, exp_1/proj_1, or role/project title when moving a specific entry or bullet"),
+        destinationSection: z
+          .string()
+          .nullable()
+          .optional()
+          .describe("Destination section name or second section when swapping/reordering sections"),
+        destinationTargetId: z
+          .string()
+          .nullable()
+          .optional()
+          .describe("Optional target entry id or title when moving a bullet under a specific existing item"),
+        bulletText: z
+          .string()
+          .nullable()
+          .optional()
+          .describe("Exact bullet text (or distinctive substring) to move between items or sections"),
+        relativePosition: z
+          .enum(["before", "after", "top", "bottom", "swap", "up", "down"])
+          .optional()
+          .describe("When reordering an entire section: place sourceSection before/after/swap destinationSection, move up/down one slot, or place at top/bottom"),
+        newSectionOrder: z
+          .array(z.string())
+          .optional()
+          .describe("Optional explicit complete sectionOrder array when rearranging sections"),
+        explanation: z
+          .string()
+          .optional()
+          .describe("Human-readable summary of the move or rearrangement"),
+      }),
+      execute: async (args) => {
+        const result = await moveResumeContentTool({
+          resumeId: context.resumeId,
+          userId: context.userId,
+          conversationId: context.conversationId,
+          sourceSection: args.sourceSection,
+          sourceTargetId: args.sourceTargetId,
+          destinationSection: args.destinationSection,
+          destinationTargetId: args.destinationTargetId,
+          bulletText: args.bulletText,
+          relativePosition: args.relativePosition,
+          newSectionOrder: args.newSectionOrder,
+          explanation: args.explanation,
+        });
+        for (const p of result.proposals) {
+          context.onProposalCreated?.(p);
+        }
+        return result;
+      },
+    }),
+
+    manage_resume_section: tool({
+      description:
+        "Add an entire new section (built-in like Certifications, Achievements, Languages, Interests, Projects, Summary, Internships OR custom like Hackathons, Awards, Publications, Volunteer, Extracurricular), remove an entire existing section, or hide/show a section in the PDF. Always stages pending proposals for explicit user approval.",
+      inputSchema: z.object({
+        action: z.enum(["add", "remove", "hide", "show"]).describe("Section action to stage"),
+        sectionName: z
+          .string()
+          .min(1)
+          .max(80)
+          .describe("Section name (e.g. Certifications, Achievements, Hackathons, Publications, Interests, Projects)"),
+        title: z.string().max(80).optional().describe("Optional display title for a new custom section"),
+        content: z.string().max(3000).optional().describe("Optional initial text content (for Summary, Interests, or custom sections)"),
+        items: z.array(z.string()).optional().describe("Optional initial bullet points or items (never invent unprovided items)"),
+        position: z.enum(["top", "bottom", "before", "after"]).optional().describe("Optional placement when adding a section"),
+        anchorSection: z.string().optional().describe("Anchor section name when position is before or after"),
+        explanation: z.string().optional().describe("Human-readable explanation of the section change"),
+      }),
+      execute: async (args) => {
+        const result = await manageResumeSectionTool({
+          resumeId: context.resumeId,
+          userId: context.userId,
+          conversationId: context.conversationId,
+          action: args.action,
+          sectionName: args.sectionName,
+          title: args.title,
+          content: args.content,
+          items: args.items,
+          position: args.position,
+          anchorSection: args.anchorSection,
+          explanation: args.explanation,
+        });
+        for (const p of result.proposals) {
+          context.onProposalCreated?.(p);
+        }
+        return result;
+      },
     }),
   };
 }

@@ -1008,5 +1008,177 @@ describe("AI Resume Agent Backend Integration (PGlite)", () => {
     expect(replyAnywhere.status).toBe(200);
     expect(replyAnywhere.json.jobSearch?.location).toBe("India");
     expect(replyAnywhere.json.jobSearch?.role).toMatch(/Python developer/i);
+
+    // 16. Rimo stages and applies section reordering via chat ("Move Projects above Work Experience")
+    const moveSectionChat = await apiJson(
+      "/api/ai/resume-chat",
+      {
+        method: "POST",
+        headers: { accept: "application/json" },
+        body: JSON.stringify({ resumeId, message: "Move Projects above Work Experience" }),
+      },
+      aliceToken
+    );
+    expect(moveSectionChat.status).toBe(200);
+    expect(moveSectionChat.json.proposals?.length).toBe(1);
+    expect(moveSectionChat.json.proposals[0].section).toBe("sectionOrder");
+
+    const appliedMove = await apiJson(
+      `/api/ai/proposals/${moveSectionChat.json.proposals[0].proposalId}/apply`,
+      {
+        method: "POST",
+        body: JSON.stringify({ force: true }),
+      },
+      aliceToken
+    );
+    expect(appliedMove.status).toBe(200);
+    const updatedOrder = appliedMove.json.resume?.sectionOrder as string[];
+    expect(updatedOrder.indexOf("projects")).toBeGreaterThan(-1);
+    expect(updatedOrder.indexOf("projects")).toBeLessThan(updatedOrder.indexOf("experience"));
+
+    // 17. Job endpoints and chat enforce India-only locations (rejecting US/foreign locations)
+    const usJobsRes = await apiJson("/jobs?role=Software%20Engineer&location=New%20York", {}, aliceToken);
+    expect(usJobsRes.status).toBe(200);
+    expect(usJobsRes.json.error).toBe("LOCATION_NOT_SUPPORTED");
+    expect(usJobsRes.json.jobs).toEqual([]);
+    expect(usJobsRes.json.message).toMatch(/located in india/i);
+
+    const usChatRes = await apiJson(
+      "/api/ai/resume-chat",
+      {
+        method: "POST",
+        headers: { accept: "application/json" },
+        body: JSON.stringify({ resumeId, message: "Show me Python developer jobs in USA" }),
+      },
+      aliceToken
+    );
+    expect(usChatRes.status).toBe(200);
+    expect(usChatRes.json.jobSearch?.error).toBe("LOCATION_NOT_SUPPORTED");
+    expect(usChatRes.json.jobSearch?.jobs).toEqual([]);
+    expect(usChatRes.json.message).toMatch(/located in india/i);
+
+    // 18. Agent adds and removes whole sections ("Add a Hackathons section" / "Remove Hackathons section")
+    const addSecChat = await apiJson(
+      "/api/ai/resume-chat",
+      {
+        method: "POST",
+        headers: { accept: "application/json" },
+        body: JSON.stringify({ resumeId, message: "Add a Hackathons section" }),
+      },
+      aliceToken
+    );
+    expect(addSecChat.status).toBe(200);
+    expect(addSecChat.json.proposals?.length).toBe(1);
+
+    const appliedAddSec = await apiJson(
+      `/api/ai/proposals/${addSecChat.json.proposals[0].proposalId}/apply`,
+      {
+        method: "POST",
+        body: JSON.stringify({ force: true }),
+      },
+      aliceToken
+    );
+    expect(appliedAddSec.status).toBe(200);
+    expect(appliedAddSec.json.resume?.customSections?.some((c: any) => c.title === "Hackathons")).toBe(true);
+
+    const rmSecChat = await apiJson(
+      "/api/ai/resume-chat",
+      {
+        method: "POST",
+        headers: { accept: "application/json" },
+        body: JSON.stringify({ resumeId, message: "Remove Hackathons section" }),
+      },
+      aliceToken
+    );
+    expect(rmSecChat.status).toBe(200);
+    expect(rmSecChat.json.proposals?.length).toBe(1);
+
+    const appliedRmSec = await apiJson(
+      `/api/ai/proposals/${rmSecChat.json.proposals[0].proposalId}/apply`,
+      {
+        method: "POST",
+        body: JSON.stringify({ force: true }),
+      },
+      aliceToken
+    );
+    expect(appliedRmSec.status).toBe(200);
+    expect(appliedRmSec.json.resume?.customSections?.some((c: any) => c.title === "Hackathons")).toBe(false);
+
+    // 19. Agent handles swapping and rearranging sections across natural phrasings
+    const beforeSwapResume = appliedRmSec.json.resume;
+    const beforeProjIdx = (beforeSwapResume.sectionOrder as string[]).indexOf("projects");
+    const beforeExpIdx = (beforeSwapResume.sectionOrder as string[]).indexOf("experience");
+
+    const swapChat = await apiJson(
+      "/api/ai/resume-chat",
+      {
+        method: "POST",
+        headers: { accept: "application/json" },
+        body: JSON.stringify({ resumeId, message: "Swap Projects and Work Experience" }),
+      },
+      aliceToken
+    );
+    expect(swapChat.status).toBe(200);
+    expect(swapChat.json.proposals?.length).toBe(1);
+    expect(swapChat.json.proposals[0].section).toBe("sectionOrder");
+
+    const appliedSwap = await apiJson(
+      `/api/ai/proposals/${swapChat.json.proposals[0].proposalId}/apply`,
+      {
+        method: "POST",
+        body: JSON.stringify({ force: true }),
+      },
+      aliceToken
+    );
+    expect(appliedSwap.status).toBe(200);
+    const swappedOrder = appliedSwap.json.resume?.sectionOrder as string[];
+    expect(swappedOrder.indexOf("projects")).toBe(beforeExpIdx);
+    expect(swappedOrder.indexOf("experience")).toBe(beforeProjIdx);
+
+    const rearrangeChat = await apiJson(
+      "/api/ai/resume-chat",
+      {
+        method: "POST",
+        headers: { accept: "application/json" },
+        body: JSON.stringify({
+          resumeId,
+          message: "Rearrange sections: Summary, Skills, Work Experience, Projects",
+        }),
+      },
+      aliceToken
+    );
+    expect(rearrangeChat.status).toBe(200);
+    expect(rearrangeChat.json.proposals?.length).toBe(1);
+    expect(rearrangeChat.json.proposals[0].section).toBe("sectionOrder");
+    const rearrangedPreview = rearrangeChat.json.proposals[0].proposedContent as string[];
+    expect(rearrangedPreview.indexOf("skills")).toBeLessThan(rearrangedPreview.indexOf("experience"));
+    expect(rearrangedPreview.indexOf("experience")).toBeLessThan(rearrangedPreview.indexOf("projects"));
+
+    // 20. Agent deletes whole sections even without typing the literal word "section"
+    const deleteWholeChat = await apiJson(
+      "/api/ai/resume-chat",
+      {
+        method: "POST",
+        headers: { accept: "application/json" },
+        body: JSON.stringify({ resumeId, message: "Delete all projects" }),
+      },
+      aliceToken
+    );
+    expect(deleteWholeChat.status).toBe(200);
+    expect(deleteWholeChat.json.proposals?.length).toBe(1);
+    expect(deleteWholeChat.json.proposals[0].section).toBe("projects");
+    expect(deleteWholeChat.json.proposals[0].operation).toBe("remove");
+
+    const appliedDeleteWhole = await apiJson(
+      `/api/ai/proposals/${deleteWholeChat.json.proposals[0].proposalId}/apply`,
+      {
+        method: "POST",
+        body: JSON.stringify({ force: true }),
+      },
+      aliceToken
+    );
+    expect(appliedDeleteWhole.status).toBe(200);
+    expect(appliedDeleteWhole.json.resume?.projects).toEqual([]);
+    expect(appliedDeleteWhole.json.resume?.sectionOrder).not.toContain("projects");
   });
 });

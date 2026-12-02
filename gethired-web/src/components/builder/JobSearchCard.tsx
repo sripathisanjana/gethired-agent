@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { AlertCircle, Briefcase, Clock, ExternalLink, Loader2, MapPin } from "lucide-react";
+import { AlertCircle, Briefcase, Clock, ExternalLink, Globe, Loader2, MapPin } from "lucide-react";
 import toast from "react-hot-toast";
 import { apiFetchMoreJobs } from "@/lib/api/api.service";
 import type { AiJobSearchResult, NormalizedJobListing } from "@/types/resume";
@@ -80,7 +80,7 @@ export function JobSearchCard({ data }: JobSearchCardProps) {
           </span>
         </div>
         <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 border border-slate-200">
-          {jobs.length} job{jobs.length === 1 ? "" : "s"}
+          {jobs.length} live opening{jobs.length === 1 ? "" : "s"}
         </span>
       </div>
 
@@ -90,17 +90,19 @@ export function JobSearchCard({ data }: JobSearchCardProps) {
           <span>{data.message}</span>
         </div>
       ) : (
-        <div className="space-y-2">
+        <ol className="space-y-2">
           {jobs.map((job, idx) => {
             const href = safeApplyUrl(job.apply_link);
             if (!href) return null;
             return (
-              <div
+              <li
                 key={`${job.title}-${job.company_name}-${idx}`}
                 className="flex flex-col gap-2 rounded-xl border border-slate-200 bg-white p-3 shadow-2xs sm:flex-row sm:items-center sm:justify-between"
               >
                 <div className="min-w-0 space-y-1">
-                  <div className="font-semibold text-[13px] text-slate-900">{job.title}</div>
+                  <div className="font-semibold text-[13px] text-slate-900">
+                    {idx + 1}. {job.title}
+                  </div>
                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
                     <span className="font-medium text-slate-800">{job.company_name}</span>
                     <span className="inline-flex items-center gap-0.5">
@@ -111,6 +113,11 @@ export function JobSearchCard({ data }: JobSearchCardProps) {
                       <span className="inline-flex items-center gap-0.5 text-slate-500">
                         <Clock className="h-3 w-3 text-slate-400" />
                         {job.posted_at}
+                      </span>
+                    )}
+                    {job.source && (
+                      <span className="rounded bg-slate-100 px-1.5 py-0.2 text-[10px] font-medium text-slate-600">
+                        {job.source}
                       </span>
                     )}
                   </div>
@@ -124,9 +131,38 @@ export function JobSearchCard({ data }: JobSearchCardProps) {
                   <span>Apply</span>
                   <ExternalLink className="h-3 w-3" />
                 </a>
-              </div>
+              </li>
             );
           })}
+        </ol>
+      )}
+
+      {/* Live job-board search links across LinkedIn and all major portals */}
+      {data.portal_links && data.portal_links.length > 0 && (
+        <div className="space-y-1.5 border-t border-sky-200/70 pt-2">
+          <div className="flex items-center gap-1 text-[11px] font-semibold text-slate-700">
+            <Globe className="h-3.5 w-3.5 text-sky-600" />
+            <span>Live Postings Across LinkedIn &amp; Job Portals:</span>
+          </div>
+          <ul className="space-y-1 pl-1">
+            {data.portal_links.map((portal) => {
+              const href = safeApplyUrl(portal.url);
+              if (!href) return null;
+              return (
+                <li key={portal.portal}>
+                  <a
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-sky-700 hover:text-sky-900 hover:underline"
+                  >
+                    <ExternalLink className="h-3 w-3 shrink-0" />
+                    <span>{portal.label}</span>
+                  </a>
+                </li>
+              );
+            })}
+          </ul>
         </div>
       )}
 

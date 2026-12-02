@@ -1,11 +1,12 @@
 import { streamText, stepCountIs, type LanguageModel, type ModelMessage } from "ai";
 import { env } from "@/config/env";
-import type { BuilderResumePayload } from "@/services/resume-snapshot";
+import { isInternshipEntry, type BuilderResumePayload } from "@/services/resume-snapshot";
 import { AI_SYSTEM_INSTRUCTIONS, buildResumeContextSummary } from "./ai-assistant.instructions";
 import { resolveAIProvider } from "./ai-assistant.provider";
 import {
   ALLOWED_TEMPLATE_IDS,
   normalizeColorValue,
+  normalizeSectionName,
   type StoredProposal,
   type SupportedSection,
 } from "./ai-assistant.schemas";
@@ -14,6 +15,8 @@ import {
   createEditProposalTool,
   getAtsScoreTool,
   getResumeTool,
+  manageResumeSectionTool,
+  moveResumeContentTool,
   resolveProfileLinkTool,
   type ProfileNavigationAction,
   type ProfilePlatform,
@@ -23,7 +26,14 @@ import {
   suggestRoleAndJobOpeningsTool,
   type JobOpeningsSuggestionResult,
 } from "./ai-assistant.job-openings";
-import { searchJobs, type JobSearchResponse } from "@/modules/jobs/job-search.service";
+import {
+  INDIA_LOCATION_PATTERN,
+  isJobLocationInIndia,
+  NON_INDIA_LOCATION_PATTERN,
+  searchJobs,
+  validateIndiaRequestedLocation,
+  type JobSearchResponse,
+} from "@/modules/jobs/job-search.service";
 import { buildVercelAiToolset } from "./ai-assistant.tools";
 
 export interface StreamEvent {
@@ -347,10 +357,19 @@ export async function runDeterministicAssistantFallback(input: {
   else if (
     (
       /(show\s+(?:me\s+)?.*?\bjobs?\b|jobs?\s+(?:for|in)\b|openings?\s+(?:for|in)\b|search\s+jobs)/i.test(lower) ||
-      (input.priorMessages?.some(
-        (m) => m.role === "assistant" && typeof m.content === "string" && /which city should i search in/i.test(m.content)
-      ) &&
-        !/\b(hi|hello|bye|ats|score|summary|skill|project|template|color|font|linkedin|github)\b/i.test(lower))
+      (() => {
+        const lastAssistant = [...(input.priorMessages || [])]
+          .reverse()
+          .find((m) => m.role === "assistant" && typeof m.content === "string")?.content;
+        return (
+          typeof lastAssistant === "string" &&
+          /which city should i search in/i.test(lastAssistant) &&
+          !/\b(hi|hello|hey|bye|ats|score|summary|skill|project|experience|education|move|reorder|add|remove|template|color|font|linkedin|github|suggest|which|what)\b/i.test(
+            lower
+          ) &&
+          message.trim().split(/\s+/).length <= 5
+        );
+      })()
     ) &&
     !/\b(which|what|suggest)\b.*\broles?\b/i.test(lower) &&
     !/\buploaded\s+resume\b/i.test(lower)
@@ -376,14 +395,26 @@ export async function runDeterministicAssistantFallback(input: {
     const isAnsweringCityPrompt =
       typeof lastAssistantText === "string" && /which city should i search in/i.test(lastAssistantText);
 
-    const locMatch = message.match(/\b(?:in|at|near)\s+([A-Za-z][A-Za-z\s,]{1,40}?)(?=\s*$|[.?!])/i);
+    const locMatch = message.match(/\b(?:in|at|near|across)\s+(?:the\s+)?([A-Za-z][A-Za-z.\s,]{1,40}?)(?=\s*$|[.?!])/i);
     const hasAnywhere = /\banywhere\b/i.test(lower);
+    const explicitForeignRequest =
+      (NON_INDIA_LOCATION_PATTERN.test(message) || /\b(u\.?s\.?a?)\b/i.test(message)) &&
+      !INDIA_LOCATION_PATTERN.test(message) &&
+      !/\b(?:us|foreign|global|american)[-\s]*based\s+compan/i.test(lower);
     const location = hasAnywhere
       ? "India"
       : locMatch?.[1]?.trim() ||
-        (isAnsweringCityPrompt && /^[a-z][a-z\s,]{1,40}$/i.test(message.trim()) ? message.trim() : "");
+        (explicitForeignRequest
+          ? message.match(/\b(united\s*states|u\.?s\.?a?|new\s*york|san\s*francisco|seattle|austin|london|uk|berlin|germany|canada|toronto|singapore|dubai|australia)\b/i)?.[1] ||
+            "USA"
+          : isAnsweringCityPrompt && /^[a-z][a-z.\s,]{1,40}$/i.test(message.trim())
+            ? message.trim()
+            : "");
 
     let role = extractRoleFromText(message);
+    if (!role && explicitForeignRequest) {
+      role = resume.personal.jobTitle || "Software Engineer";
+    }
     if (!role && isAnsweringCityPrompt) {
       const priorUserMsgs = [...(input.priorMessages || [])].reverse().filter((m) => m.role === "user");
       for (const pm of priorUserMsgs) {
@@ -421,9 +452,19 @@ export async function runDeterministicAssistantFallback(input: {
               `${idx + 1}. **${j.title}** — ${j.company_name} (${j.location}${j.posted_at ? ` · ${j.posted_at}` : ""}) — [Apply](${j.apply_link})`
           )
           .join("\n");
-        reply = `Here are job openings for **${res.role}** in **${res.location}**:\n\n${lines}`;
+        const portalLines =
+          res.portal_links && res.portal_links.length > 0
+            ? `\n\n**Live Postings on LinkedIn & Job Portals**\n` +
+              res.portal_links.map((p) => `- [${p.label}](${p.url})`).join("\n")
+            : "";
+        reply = `Here are job openings for **${res.role}** in **${res.location}**:\n\n${lines}${portalLines}`;
       } else {
-        reply = res.message;
+        const portalLines =
+          res.portal_links && res.portal_links.length > 0
+            ? `\n\n**Search Live Postings Directly**\n` +
+              res.portal_links.map((p) => `- [${p.label}](${p.url})`).join("\n")
+            : "";
+        reply = `${res.message}${portalLines}`;
       }
     }
   }
@@ -569,6 +610,454 @@ export async function runDeterministicAssistantFallback(input: {
         `Updated independent theme styling (${Object.entries(patch).map(([k, v]) => `${k}: ${String(v)}`).join(", ")}) while keeping template "${resume.templateId}" unchanged.`
       );
       reply = `I staged updating your resume theme styling (**${Object.values(patch).join(", ")}**) without changing your **${resume.templateId}** template. Click **Accept & Apply** to preview the updated PDF.`;
+    }
+  }
+  // 2c. Move content between sections, swap/rearrange sections, or reorder sections (offline fallback)
+  else if (
+    /\b(move|reorder|re-?order|rearrange|re-?arrange|swap|interchange|exchange|flip|trade|switch|shift|transfer|put|place|bring|push|organize|reorganize|drag|relocate)\b/i.test(
+      lower
+    ) &&
+    !/\b(template|color|colour|font|linked\s*in|git\s*hub|job\s*openings?|job\s*search|openings)\b/i.test(lower) &&
+    (
+      /\b(sections?|above|before|below|under|after|top|bottom|first|last|end|up|down|higher|lower|from\b.*\bto)\b/i.test(
+        lower
+      ) ||
+      /\b(?:swap|interchange|exchange|flip|trade|switch|rearrange|re-?arrange|reorder|re-?order|organize|reorganize)\b/i.test(
+        lower
+      ) ||
+      /\bto\s+(?:my\s+)?(work\s*experience|experience|internships?|projects?|education|skills|summary|certifications?|achievements?|publications?|volunteer|leadership|interests?|references?)\b/i.test(
+        lower
+      )
+    )
+  ) {
+    const cleanSectionToken = (raw: string) =>
+      raw
+        .replace(/^(?:the|my|this|that)\s+/i, "")
+        .replace(/\s+sections?$/i, "")
+        .trim();
+
+    const extractSectionNamesInMessage = (): Array<{ key: string; index: number }> => {
+      const patterns: Array<[RegExp, string]> = [
+        [/\bwork\s+experience\b|\bprofessional\s+experience\b|\bexperience\b/i, "experience"],
+        [/\binternships?\b/i, "internships"],
+        [/\bprojects?\b/i, "projects"],
+        [/\beducation\b/i, "education"],
+        [/\bskills?\b/i, "skills"],
+        [/\bsummary\b|\bprofile\b/i, "summary"],
+        [/\bcertifications?\b/i, "certifications"],
+        [/\bachievements?\b|\bawards?\b/i, "achievements"],
+        [/\blanguages?\b/i, "languages"],
+        [/\binterests?\b|\bhobbies\b/i, "interests"],
+        [/\breferences?\b/i, "references"],
+        [/\bpublications?\b/i, "publications"],
+        [/\bvolunteer(?:ing)?\b/i, "volunteer"],
+        [/\bleadership\b/i, "leadership"],
+      ];
+      const hits: Array<{ key: string; index: number }> = [];
+      for (const cs of resume.customSections) {
+        const idx = lower.indexOf(cs.title.toLowerCase());
+        if (idx >= 0) hits.push({ key: cs.id, index: idx });
+      }
+      for (const [re, key] of patterns) {
+        const m = message.match(re);
+        if (m && m.index !== undefined && !hits.some((h) => h.key === key)) {
+          hits.push({ key, index: m.index });
+        }
+      }
+      return hits.sort((a, b) => a.index - b.index);
+    };
+
+    const secHits = extractSectionNamesInMessage();
+    const isSwapIntent = /\b(swap|interchange|exchange|flip|trade|switch)\b/i.test(lower);
+    const isRearrangeIntent = /\b(rearrange|re-?arrange|reorder|re-?order|organize|reorganize)\b/i.test(lower);
+
+    const bulletQuotedMatch = message.match(
+      /(?:move|transfer|shift)\s+(?:the\s+)?(?:bullet|point|line|item)?\s*["']([^"'\n]+)["']\s+from\s+(.+?)\s+(?:to|into|under)\s+(.+)$/i
+    );
+    const swapRegexMatch = message.match(
+      /(?:swap|interchange|exchange|flip|trade|switch)\s+(?:the\s+|positions?\s+of\s+)?(?:sections?\s+)?([A-Za-z0-9 &_-]{2,40}?)\s+(?:and|with|&)\s+(?:the\s+)?([A-Za-z0-9 &_-]{2,40}?)(?:\s+sections?)?[.!?]*$/i
+    );
+    const reorderUpDownMatch = message.match(
+      /(?:move|shift|bring|push|put)\s+(?:the\s+)?([A-Za-z0-9 &_-]{2,40}?)\s+(?:section\s+)?(up|down|higher|lower)(?:\s+section)?[.!?]*$/i
+    );
+    const reorderBeforeAfterMatch = message.match(
+      /(?:move|put|place|shift|bring|push)\s+(?:the\s+)?([A-Za-z0-9 &_-]{2,40}?)\s+(?:section\s+)?(above|before|below|under|after)\s+(?:the\s+)?([A-Za-z0-9 &_-]{2,40}?)(?:\s+section)?[.!?]*$/i
+    );
+    const reorderEdgeMatch =
+      message.match(
+        /(?:move|put|place|shift|bring|push)\s+(?:the\s+)?([A-Za-z0-9 &_-]{2,40}?)\s+(?:section\s+)?(?:to|at)\s+(?:the\s+)?(top|bottom|first|last|end)\b/i
+      ) ||
+      message.match(
+        /(?:move|put|place|bring|push)\s+(?:the\s+)?([A-Za-z0-9 &_-]{2,40}?)\s+(?:section\s+)?(first|last)[.!?]*$/i
+      );
+    const fromToMatch = message.match(
+      /(?:move|transfer|shift)\s+(?:the\s+|my\s+)?(.+?)\s+from\s+(?:the\s+|my\s+)?([A-Za-z0-9 &_-]{2,40}?)\s+(?:section\s+)?(?:to|into|under)\s+(?:the\s+|my\s+)?(.+)$/i
+    );
+
+    let moveResult: Awaited<ReturnType<typeof moveResumeContentTool>> | null = null;
+
+    if (bulletQuotedMatch) {
+      const bulletText = bulletQuotedMatch[1].trim();
+      const rawSrc = cleanSectionToken(bulletQuotedMatch[2]);
+      const rawDst = cleanSectionToken(bulletQuotedMatch[3]);
+      onEvent({
+        event: "tool-call",
+        data: { toolName: "move_resume_content", input: { sourceSection: rawSrc, destinationSection: rawDst, bulletText } },
+      });
+      moveResult = await moveResumeContentTool({
+        resumeId: resume.id,
+        userId,
+        conversationId,
+        sourceSection: rawSrc,
+        destinationSection: rawDst,
+        bulletText,
+      });
+    } else if (isSwapIntent && (secHits.length >= 2 || swapRegexMatch)) {
+      const srcSec = secHits.length >= 2 ? secHits[0].key : cleanSectionToken(swapRegexMatch![1]);
+      const dstSec = secHits.length >= 2 ? secHits[1].key : cleanSectionToken(swapRegexMatch![2]);
+      onEvent({
+        event: "tool-call",
+        data: {
+          toolName: "move_resume_content",
+          input: { sourceSection: srcSec, destinationSection: dstSec, relativePosition: "swap" },
+        },
+      });
+      moveResult = await moveResumeContentTool({
+        resumeId: resume.id,
+        userId,
+        conversationId,
+        sourceSection: srcSec,
+        destinationSection: dstSec,
+        relativePosition: "swap",
+      });
+    } else if (isRearrangeIntent && secHits.length >= 2 && !/\b(above|before|below|after|under)\b/i.test(lower)) {
+      const explicitOrder = secHits.map((h) => h.key);
+      onEvent({
+        event: "tool-call",
+        data: {
+          toolName: "move_resume_content",
+          input: { sourceSection: "sectionOrder", newSectionOrder: explicitOrder },
+        },
+      });
+      moveResult = await moveResumeContentTool({
+        resumeId: resume.id,
+        userId,
+        conversationId,
+        sourceSection: "sectionOrder",
+        newSectionOrder: explicitOrder,
+      });
+    } else if (reorderUpDownMatch) {
+      const srcSec = cleanSectionToken(reorderUpDownMatch[1]);
+      const dirWord = reorderUpDownMatch[2].toLowerCase();
+      const relativePosition = dirWord === "up" || dirWord === "higher" ? "up" : "down";
+      onEvent({
+        event: "tool-call",
+        data: { toolName: "move_resume_content", input: { sourceSection: srcSec, relativePosition } },
+      });
+      moveResult = await moveResumeContentTool({
+        resumeId: resume.id,
+        userId,
+        conversationId,
+        sourceSection: srcSec,
+        relativePosition,
+      });
+    } else if (reorderBeforeAfterMatch) {
+      const srcSec = cleanSectionToken(reorderBeforeAfterMatch[1]);
+      const dirWord = reorderBeforeAfterMatch[2].toLowerCase();
+      const dstSec = cleanSectionToken(reorderBeforeAfterMatch[3]);
+      const relativePosition = dirWord === "above" || dirWord === "before" ? "before" : "after";
+      onEvent({
+        event: "tool-call",
+        data: { toolName: "move_resume_content", input: { sourceSection: srcSec, destinationSection: dstSec, relativePosition } },
+      });
+      moveResult = await moveResumeContentTool({
+        resumeId: resume.id,
+        userId,
+        conversationId,
+        sourceSection: srcSec,
+        destinationSection: dstSec,
+        relativePosition,
+      });
+    } else if (reorderEdgeMatch) {
+      const srcSec = cleanSectionToken(reorderEdgeMatch[1]);
+      const posWord = reorderEdgeMatch[2].toLowerCase();
+      const relativePosition = posWord === "top" || posWord === "first" ? "top" : "bottom";
+      onEvent({
+        event: "tool-call",
+        data: { toolName: "move_resume_content", input: { sourceSection: srcSec, relativePosition } },
+      });
+      moveResult = await moveResumeContentTool({
+        resumeId: resume.id,
+        userId,
+        conversationId,
+        sourceSection: srcSec,
+        relativePosition,
+      });
+    } else if (fromToMatch) {
+      const itemHint = fromToMatch[1].trim();
+      const rawSrc = cleanSectionToken(fromToMatch[2]);
+      const rawDst = cleanSectionToken(fromToMatch[3]);
+      onEvent({
+        event: "tool-call",
+        data: {
+          toolName: "move_resume_content",
+          input: { sourceSection: rawSrc, sourceTargetId: itemHint, destinationSection: rawDst },
+        },
+      });
+      moveResult = await moveResumeContentTool({
+        resumeId: resume.id,
+        userId,
+        conversationId,
+        sourceSection: rawSrc,
+        sourceTargetId: itemHint,
+        destinationSection: rawDst,
+      });
+    } else {
+      if (secHits.length >= 2) {
+        const srcSec = secHits[0].key;
+        const dstSec = secHits[secHits.length - 1].key;
+        const isPosMove = /\b(above|before|below|after)\b/i.test(lower);
+        const relativePosition = isPosMove
+          ? /\b(above|before)\b/i.test(lower)
+            ? "before"
+            : "after"
+          : undefined;
+        onEvent({
+          event: "tool-call",
+          data: { toolName: "move_resume_content", input: { sourceSection: srcSec, destinationSection: dstSec, relativePosition } },
+        });
+        moveResult = await moveResumeContentTool({
+          resumeId: resume.id,
+          userId,
+          conversationId,
+          sourceSection: srcSec,
+          destinationSection: dstSec,
+          relativePosition,
+        });
+      }
+    }
+
+    if (moveResult) {
+      onEvent({ event: "tool-result", data: { toolName: "move_resume_content", output: moveResult } });
+      for (const prop of moveResult.proposals) {
+        createdProposals.push(prop);
+        onEvent({ event: "proposal", data: prop });
+      }
+      reply = moveResult.moved
+        ? `I staged the update for you (**${moveResult.summary}**). Click **Accept All** (or **Accept & Apply** on each card) to update your resume and regenerate the PDF.`
+        : moveResult.summary;
+    } else {
+      reply =
+        "Please specify which sections or items you want to rearrange or move (for example: *Swap Projects and Work Experience*, *Rearrange sections: Summary, Skills, Projects, Experience*, *Move Projects above Work Experience*, or *Move my Software Intern role from Internships to Work Experience*).";
+    }
+  }
+  // 2d. Add bullet point or detail under an existing section item (offline fallback)
+  else if (
+    /\b(add|append|insert|include)\b/i.test(lower) &&
+    (/\b(bullet|sub-?bullet|sub-?point|point|detail|accomplishment|note)\b.*\b(under|to|in|into|for)\b/i.test(lower) ||
+      /\bunder\s+(?:my\s+|the\s+)?(?:[\w\s-]{2,40}?\b)?(?:experience|internship|project|education|role|position|company|volunteer|leadership|publication)/i.test(
+        lower
+      ))
+  ) {
+    const quotedBullet = message.match(/["']([^"'\n]{4,300})["']/)?.[1]?.trim();
+    const colonBullet = message.match(/:\s*(.+)$/)?.[1]?.trim();
+    const rawBulletText =
+      quotedBullet ||
+      colonBullet ||
+      message
+        .replace(/^.*?\b(?:add|append|insert|include)\b\s+(?:a\s+|an\s+|new\s+)?(?:(?:bullet(?:\s+point)?|sub-?bullet|sub-?point|point|detail|accomplishment)\s*(?:saying|that|:)?\s*)?/i, "")
+        .replace(/\s+\b(?:under|to|into)\s+(?:my\s+|the\s+)?.+$/i, "")
+        .trim();
+
+    if (!rawBulletText || rawBulletText.length < 3) {
+      reply = "What exact bullet point text would you like me to add under that item?";
+    } else {
+      const workItems = resume.experience.filter((e) => !isInternshipEntry(e));
+      const internItems = resume.experience.filter((e) => isInternshipEntry(e));
+
+      const matchedExp = workItems.find(
+        (e) => lower.includes(e.company.toLowerCase()) || lower.includes(e.jobTitle.toLowerCase())
+      );
+      const matchedIntern = internItems.find(
+        (e) => lower.includes(e.company.toLowerCase()) || lower.includes(e.jobTitle.toLowerCase())
+      );
+      const matchedProj = resume.projects.find((p) => lower.includes(p.title.toLowerCase()));
+      const matchedEdu = resume.education.find(
+        (ed) => lower.includes(ed.institution.toLowerCase()) || lower.includes(ed.degree.toLowerCase())
+      );
+      const matchedCustom = resume.customSections.find((c) => lower.includes(c.title.toLowerCase()));
+
+      let chosenSection: SupportedSection | null = null;
+      let chosenTargetId: string | undefined;
+      let chosenLabel = "";
+
+      if (matchedCustom) {
+        chosenSection = "customSections";
+        chosenTargetId = matchedCustom.id;
+        chosenLabel = matchedCustom.title;
+      } else if (matchedProj || /\bproject\b/i.test(lower)) {
+        const target = matchedProj || resume.projects[0];
+        if (target) {
+          chosenSection = "projects";
+          chosenTargetId = target.id;
+          chosenLabel = target.title;
+        }
+      } else if (matchedIntern || /\bintern/i.test(lower)) {
+        const target = matchedIntern || internItems[0];
+        if (target) {
+          chosenSection = "internships";
+          chosenTargetId = target.id;
+          chosenLabel = `${target.jobTitle} at ${target.company}`;
+        }
+      } else if (matchedEdu || /\beducation|degree|university|college\b/i.test(lower)) {
+        const target = matchedEdu || resume.education[0];
+        if (target) {
+          chosenSection = "education";
+          chosenTargetId = target.id;
+          chosenLabel = `${target.degree} at ${target.institution}`;
+        }
+      } else if (matchedExp || /\bexperience|work|job|role\b/i.test(lower)) {
+        const target = matchedExp || workItems[0];
+        if (target) {
+          chosenSection = "experience";
+          chosenTargetId = target.id;
+          chosenLabel = `${target.jobTitle} at ${target.company}`;
+        }
+      } else {
+        const secKeyword = message.match(/\b(publications?|volunteer|leadership)\b/i)?.[1];
+        const secNorm = secKeyword ? normalizeSectionName(secKeyword) : null;
+        if (secNorm) {
+          chosenSection = secNorm;
+          chosenLabel = secNorm;
+        }
+      }
+
+      if (!chosenSection) {
+        reply = "Which section or item (for example, a Work Experience role, Internship, Project, or Education entry) should I add this bullet under?";
+      } else {
+        const payload =
+          chosenSection === "education"
+            ? { addDetails: [rawBulletText] }
+            : chosenSection === "customSections" ||
+                chosenSection === "publications" ||
+                chosenSection === "volunteer" ||
+                chosenSection === "leadership"
+              ? { addItems: [rawBulletText] }
+              : { addBullets: [rawBulletText] };
+        await emitProposal(
+          chosenSection,
+          "update",
+          payload,
+          `Added bullet point under "${chosenLabel || chosenSection}": "${rawBulletText}" while keeping all existing bullets.`,
+          chosenTargetId
+        );
+        reply = `I staged adding **"${rawBulletText}"** under **${chosenLabel || chosenSection}** without removing your existing bullets. Click **Accept & Apply** to update your resume and PDF.`;
+      }
+    }
+  }
+  // 2e. Add, remove, hide, or show an entire resume section (offline fallback — works with or without literal word "section")
+  else if (
+    (() => {
+      if (/\b(template|color|colour|font|move|reorder|rearrange|swap|switch|jobs?|openings?|postings?|linked\s*in|git\s*hub|ats)\b/i.test(lower)) {
+        return false;
+      }
+      if (!/\b(add|create|include|enable|remove|delete|drop|erase|clear|get\s+rid\s+of|hide|show|unhide)\b/i.test(lower)) {
+        return false;
+      }
+      if (/\bsection\b/i.test(lower)) return true;
+      const bareMatch = message.match(
+        /^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:kindly\s+)?(?:add|create|include|enable|remove|delete|drop|erase|clear|get\s+rid\s+of|hide|show|unhide)\s+(?:the\s+|my\s+|a\s+|an\s+|all\s+(?:the\s+|my\s+)?|entire\s+|whole\s+)*([A-Za-z0-9 &/_-]{2,45}?)(?:\s+(?:from|in|to)\s+(?:the\s+|my\s+)?resume)?(?:\s+please)?[.!?]*$/i
+      );
+      if (!bareMatch?.[1]) return false;
+      const clean = bareMatch[1].trim().replace(/^(?:the|my|a|an|all|entire|whole)\s+/i, "").trim();
+      if (!clean || /^resume$/i.test(clean)) return false;
+      if (resume.customSections.some((c) => c.title.toLowerCase() === clean.toLowerCase())) return true;
+      const norm = normalizeSectionName(clean);
+      if (!norm || ["template", "theme", "sectionOrder", "customSections", "personal"].includes(norm)) return false;
+      const isAddOnlyVerb = !/\b(remove|delete|drop|erase|clear|get\s+rid\s+of|hide|show|unhide)\b/i.test(lower);
+      if (isAddOnlyVerb && norm === "skills") return false;
+      const hasAllWord = /\b(all|entire|whole)\b/i.test(lower);
+      if (
+        !hasAllWord &&
+        ["projects", "certifications", "achievements", "languages", "references", "internships"].includes(norm) &&
+        !clean.toLowerCase().endsWith("s")
+      ) {
+        return false;
+      }
+      return true;
+    })()
+  ) {
+    const isRemove = /\b(remove|delete|drop|erase|clear|get\s+rid\s+of)\b/i.test(lower);
+    const isHide = /\bhide\b/i.test(lower);
+    const isShow = /\b(show|unhide)\b/i.test(lower);
+    const action: "add" | "remove" | "hide" | "show" = isRemove
+      ? "remove"
+      : isHide
+        ? "hide"
+        : isShow
+          ? "show"
+          : "add";
+
+    const sectionNameMatch =
+      message.match(
+        /\b(?:add|create|include|enable|remove|delete|drop|erase|clear|get\s+rid\s+of|hide|show|unhide)\s+(?:the\s+|a\s+|an\s+|my\s+|new\s+|entire\s+|whole\s+|all\s+|custom\s+)*(?:section\s+(?:called|named|for|titled)\s+)?["']?([A-Za-z0-9 &/_-]{2,50}?)["']?\s+section\b/i
+      ) ||
+      message.match(
+        /\b(?:add|create|include|enable|remove|delete|drop|erase|clear|get\s+rid\s+of|hide|show|unhide)\s+(?:the\s+|my\s+|a\s+|an\s+|new\s+|entire\s+|whole\s+|custom\s+)*section\s+(?:called\s+|named\s+|for\s+|titled\s+)?["']?([A-Za-z0-9 &/_-]{2,50}?)["']?(?=$|[.:,;]|with\b|\s+(?:from|in|to)\b)/i
+      ) ||
+      message.match(
+        /\bsection\s+(?:called|named|for|titled)\s+["']?([A-Za-z0-9 &/_-]{2,50}?)["']?(?=$|[.:,;]|with\b)/i
+      ) ||
+      message.match(
+        /^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:kindly\s+)?(?:add|create|include|enable|remove|delete|drop|erase|clear|get\s+rid\s+of|hide|show|unhide)\s+(?:the\s+|my\s+|a\s+|an\s+|all\s+(?:the\s+|my\s+)?|entire\s+|whole\s+)*([A-Za-z0-9 &/_-]{2,45}?)(?:\s+(?:from|in|to)\s+(?:the\s+|my\s+)?resume)?(?:\s+please)?[.!?]*$/i
+      );
+
+    const rawSecName =
+      sectionNameMatch?.[1]
+        ?.trim()
+        .replace(/^(?:the|my|a|an|all|entire|whole|custom|section)\s+/gi, "")
+        .replace(/\s+sections?$/i, "")
+        .trim() || "";
+    const withContentMatch = message.match(/\b(?:with|saying|content|:)\s+(.+)$/i)?.[1]?.trim();
+
+    if (!rawSecName) {
+      reply = `Which section would you like me to ${action} (for example: Certifications, Publications, Hackathons, Achievements, or Interests)?`;
+    } else {
+      const itemsList =
+        withContentMatch && action === "add"
+          ? withContentMatch
+              .split(/\r?\n|;|,/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+      onEvent({
+        event: "tool-call",
+        data: { toolName: "manage_resume_section", input: { action, sectionName: rawSecName, items: itemsList } },
+      });
+      const secRes = await manageResumeSectionTool({
+        resumeId: resume.id,
+        userId,
+        conversationId,
+        action,
+        sectionName: rawSecName,
+        ...(withContentMatch && /^(summary|interests?)$/i.test(rawSecName)
+          ? { content: withContentMatch }
+          : itemsList
+            ? { items: itemsList }
+            : {}),
+      });
+      onEvent({
+        event: "tool-result",
+        data: { toolName: "manage_resume_section", output: secRes },
+      });
+      for (const prop of secRes.proposals) {
+        createdProposals.push(prop);
+        onEvent({ event: "proposal", data: prop });
+      }
+      reply =
+        secRes.proposals.length > 0
+          ? `${secRes.summary} Click **Accept & Apply** to update your resume and PDF.`
+          : secRes.summary;
     }
   }
   // 3. Add skills
@@ -735,7 +1224,7 @@ export async function runDeterministicAssistantFallback(input: {
   }
   // 7. Improve work experience
   else if (lower.includes("experience") || lower.includes("work")) {
-    const workList = resume.experience.filter((e) => !/intern/i.test(`${e.employmentType || ""} ${e.jobTitle}`));
+    const workList = resume.experience.filter((e) => !isInternshipEntry(e));
     if (workList.length === 0) {
       reply = "You don't have any work experience entries yet. Share a role, company, and dates if you'd like me to add one.";
     } else {
@@ -786,7 +1275,7 @@ export async function runDeterministicAssistantFallback(input: {
 }
 
 const STOP_RESUME_TERMS =
-  /\b(resume|cv|curriculum|summary|profile|skill|skills|experience|internship|work history|employment|job|jobs|opening|openings|vacancy|vacancies|hiring|apply|career|careers|role|roles|title|headline|project|projects|education|degree|gpa|certification|certifications|language|achievement|award|publication|volunteer|leadership|interest|reference|template|theme|color|colour|font|heading|header|margin|spacing|ats|tailor|bullet|pdf|section|portfolio|linkedin|linked\s+in|github|git\s+hub|proposal|accept|decline|suggest|suggestion|suggestions|recommend|recommendation|recommendations|uploaded|anywhere|city|location|hyderabad|bengaluru|bangalore|mumbai|delhi|pune|chennai|india)\b/i;
+  /\b(resume|cv|curriculum|summary|profile|skill|skills|experience|internship|internships|work history|employment|job|jobs|opening|openings|vacancy|vacancies|hiring|apply|career|careers|role|roles|title|headline|project|projects|education|degree|gpa|certification|certifications|language|achievement|award|publication|publications|volunteer|leadership|interest|reference|template|theme|color|colour|font|heading|header|margin|spacing|ats|tailor|bullet|bullets|sub-?bullet|sub-?point|detail|pdf|section|sections|order|reorder|move|transfer|portfolio|linkedin|linked\s+in|github|git\s+hub|proposal|accept|decline|suggest|suggestion|suggestions|recommend|recommendation|recommendations|uploaded|anywhere|city|location|hyderabad|bengaluru|bangalore|mumbai|delhi|pune|chennai|india)\b/i;
 
 const CLEARLY_UNRELATED_PATTERNS = [
   /\b(weather|forecast|temperature|rain today|climate in)\b/i,
@@ -861,6 +1350,8 @@ export async function executeAgentLoop(input: {
   resume: BuilderResumePayload;
   uploadedExtractedText?: string | null;
   priorMessages: ModelMessage[];
+  isNewDaySession?: boolean;
+  currentDateLabel?: string;
   message: string;
   jobDescription?: string;
   modelOverride?: LanguageModel;
@@ -941,11 +1432,19 @@ export async function executeAgentLoop(input: {
     ? `\n\n[TARGET JOB DESCRIPTION PROVIDED BY USER]:\n${input.jobDescription.trim().slice(0, 12000)}`
     : "";
 
+  const isGreetingOnly = !(input.jobDescription && input.jobDescription.trim().length >= 30) && Boolean(getGreetingOrFarewellReply(input.message));
+  const scopedHistory = isGreetingOnly ? [] : input.priorMessages;
+  const dateHeader = input.currentDateLabel
+    ? `Current Date: ${input.currentDateLabel}${input.isNewDaySession ? " (User resumed this chat on a new day — treat earlier unfinished questions from previous days as closed unless explicitly referenced)" : ""}\n`
+    : "";
+
   const messages: ModelMessage[] = [
-    ...input.priorMessages,
+    ...scopedHistory,
     {
       role: "user",
-      content: `Current Resume Context:\n${buildResumeContextSummary(input.resume, input.uploadedExtractedText)}${jdBlock}\n\nUser Request:\n${input.message}`,
+      content:
+        `${dateHeader}Current Resume Context:\n${buildResumeContextSummary(input.resume, input.uploadedExtractedText)}${jdBlock}\n\n` +
+        `[CURRENT USER MESSAGE — RESPOND STRICTLY TO THIS MESSAGE ONLY]:\n${input.message}`,
     },
   ];
 
@@ -1063,6 +1562,61 @@ export async function executeAgentLoop(input: {
 
   if (lastStreamErr) {
     throw lastStreamErr;
+  }
+
+  // Safeguard: enforce India-only job results and recover if live LLM skipped search_jobs or output US/table listings
+  const hasJobIntent = /\b(jobs?|openings?|postings?|positions?|linkedin|naukri|indeed|portals?)\b/i.test(input.message);
+  const leakedForeignListings =
+    hasJobIntent &&
+    !jobSearch &&
+    NON_INDIA_LOCATION_PATTERN.test(assistantText) &&
+    !/\bonly\s+provide\s+job\s+openings\s+located\s+in\s+india\b/i.test(assistantText);
+
+  if (
+    !jobSearch &&
+    !jobSuggestions &&
+    hasJobIntent &&
+    (/\|\s*Title\s*\|/i.test(assistantText) ||
+      /\[View Job\]/i.test(assistantText) ||
+      leakedForeignListings ||
+      /\b(?:live\s+postings?|linked\s*in.*portals?)\b/i.test(input.message)) &&
+    !/which city should i search in/i.test(assistantText)
+  ) {
+    const inferredRole =
+      input.message.match(/\b(?:jobs?|openings?|postings?|positions?)\s+for\s+([A-Za-z0-9.+/#&\s-]{2,60}?)(?=\s+\b(?:in|on|across|at)\b|\s*$|[.?])/i)?.[1]?.trim() ||
+      input.message.match(/\b(?:show\s+(?:me\s+)?|find\s+)(?:live\s+)?([A-Za-z0-9.+/#&\s-]{2,60}?)\s+(?:jobs?|openings?|postings?|positions?)\b/i)?.[1]?.trim() ||
+      input.resume.personal.jobTitle ||
+      "Software Engineer";
+    const rawInferredLoc =
+      input.message.match(/\b(?:in|at|near|across)\s+(?:the\s+)?([A-Za-z][A-Za-z.\s,]{1,35}?)(?=\s*$|[.?])/i)?.[1]?.trim() ||
+      ((NON_INDIA_LOCATION_PATTERN.test(input.message) || /\bU\.?S\.?A?\b/.test(input.message)) &&
+      !INDIA_LOCATION_PATTERN.test(input.message) &&
+      !/\b(?:us|foreign|global|american)[-\s]*based\s+compan/i.test(input.message)
+        ? "USA"
+        : input.resume.personal.location && isJobLocationInIndia(input.resume.personal.location)
+          ? input.resume.personal.location
+          : "India");
+    const locCheck = validateIndiaRequestedLocation(rawInferredLoc);
+    const safeLoc = locCheck.valid ? locCheck.normalizedLocation : rawInferredLoc;
+    try {
+      const recovered = await searchJobs(inferredRole, safeLoc);
+      jobSearch = recovered;
+      input.onEvent({ event: "job-search", data: recovered });
+      if (!locCheck.valid) {
+        const notice = `\n\n**Note:** ${recovered.message}`;
+        assistantText += notice;
+        input.onEvent({ event: "text-delta", data: { delta: notice } });
+      }
+      if (recovered.portal_links && recovered.portal_links.length > 0) {
+        const portalMarkdown =
+          `\n\n**Verified Live Links Across LinkedIn & Job Portals (${recovered.role} · ${locCheck.valid ? recovered.location : "India"})**\n` +
+          recovered.portal_links.map((p) => `- [${p.label}](${p.url})`).join("\n");
+        assistantText += portalMarkdown;
+        input.onEvent({ event: "text-delta", data: { delta: portalMarkdown } });
+      }
+    } catch {
+      // Best-effort safeguard should not break completed stream
+    }
   }
 
   if (proposalsCreated.length > 0 && !textAfterLastProposal) {

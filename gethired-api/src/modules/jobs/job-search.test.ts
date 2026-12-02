@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearJobSearchCache,
+  isJobLocationInIndia,
+  isJobPostingLive,
   mergeJobSources,
   normalizeJobLocation,
   searchJobs,
@@ -167,5 +169,126 @@ describe("SerpApi Job Search Module", () => {
         new Response(JSON.stringify({ jobs_results: [] }), { status: 200 })) as typeof fetch,
     });
     expect(emptyRes.error).toBe("NO_RESULTS");
+    expect(emptyRes.portal_links?.some((p) => p.portal === "linkedin" && p.url.includes("f_TPR=r2592000"))).toBe(true);
+    expect(emptyRes.portal_links?.some((p) => p.portal === "glassdoor")).toBe(true);
+    expect(emptyRes.portal_links?.some((p) => p.portal === "foundit")).toBe(true);
+  });
+
+  it("filters out expired 404/HTML job links when URL verification is enabled", async () => {
+    const verifyFetch = vi.fn(async (input: URL | RequestInfo) => {
+      const u = String(input);
+      if (u.includes("serpapi.com")) {
+        return new Response(
+          JSON.stringify({
+            jobs_results: [
+              {
+                title: "Live Python Engineer",
+                company_name: "ActiveCo",
+                location: "Hyderabad, India",
+                apply_options: [{ link: "https://jobs.example.com/active-role" }],
+              },
+              {
+                title: "Closed Python Engineer",
+                company_name: "DeadCo",
+                location: "Hyderabad, India",
+                apply_options: [{ link: "https://jobs.example.com/expired-role" }],
+              },
+              {
+                title: "Not Found Role",
+                company_name: "GoneCo",
+                location: "Hyderabad, India",
+                apply_options: [{ link: "https://jobs.example.com/missing-role" }],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (u.includes("active-role")) {
+        return new Response("<html><body>Apply now for Live Python Engineer</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        });
+      }
+      if (u.includes("expired-role")) {
+        return new Response("<html><body>Sorry, this job has expired.</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    expect(await isJobPostingLive("https://jobs.example.com/active-role", verifyFetch as unknown as typeof fetch)).toBe(true);
+    expect(await isJobPostingLive("https://jobs.example.com/expired-role", verifyFetch as unknown as typeof fetch)).toBe(false);
+    expect(await isJobPostingLive("https://jobs.example.com/missing-role", verifyFetch as unknown as typeof fetch)).toBe(false);
+
+    const res = await searchJobs("Python Engineer", "Hyderabad", null, {
+      fetchImpl: verifyFetch as unknown as typeof fetch,
+      verifyUrls: true,
+    });
+    expect(res.jobs).toHaveLength(1);
+    expect(res.jobs[0].title).toBe("Live Python Engineer");
+    expect(res.portal_links?.length).toBeGreaterThanOrEqual(5);
+  });
+
+  it("allows US-based companies hiring in India while excluding US and other non-India locations", async () => {
+    expect(isJobLocationInIndia("Hyderabad, Telangana, India")).toBe(true);
+    expect(isJobLocationInIndia("Bengaluru, Karnataka")).toBe(true);
+    expect(isJobLocationInIndia("United States")).toBe(false);
+    expect(isJobLocationInIndia("Seattle, WA")).toBe(false);
+    expect(isJobLocationInIndia("Berlin, Germany")).toBe(false);
+    expect(isJobLocationInIndia("Remote (Worldwide)")).toBe(false);
+
+    // Reject requesting US or other non-India cities directly
+    const usRequest = await searchJobs("Software Engineer", "New York");
+    expect(usRequest.error).toBe("LOCATION_NOT_SUPPORTED");
+    expect(usRequest.jobs).toEqual([]);
+    expect(usRequest.message).toMatch(/only provide job openings located in india/i);
+
+    const mixedMockFetch = vi.fn(async (input: URL | RequestInfo) => {
+      const reqUrl = String(input);
+      expect(reqUrl).toContain("gl=in");
+      return new Response(
+        JSON.stringify({
+          jobs_results: [
+            {
+              title: "Software Engineer II",
+              company_name: "Microsoft",
+              location: "Hyderabad, Telangana, India",
+              apply_options: [{ link: "https://careers.microsoft.com/india-role" }],
+            },
+            {
+              title: "Backend Engineer",
+              company_name: "Google",
+              location: "Bengaluru, Karnataka",
+              apply_options: [{ link: "https://careers.google.com/bengaluru-role" }],
+            },
+            {
+              title: "Software Engineer",
+              company_name: "Amazon",
+              location: "Seattle, WA, United States",
+              apply_options: [{ link: "https://amazon.jobs/seattle-role" }],
+            },
+            {
+              title: "Platform Engineer",
+              company_name: "Stripe",
+              location: "Dublin, Ireland",
+              apply_options: [{ link: "https://stripe.com/jobs/dublin" }],
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    });
+
+    const indiaResults = await searchJobs("Software Engineer", "anywhere", null, {
+      fetchImpl: mixedMockFetch as unknown as typeof fetch,
+    });
+    expect(indiaResults.location).toBe("India");
+    expect(indiaResults.jobs).toHaveLength(2);
+    expect(indiaResults.jobs.map((j) => j.company_name)).toEqual(["Microsoft", "Google"]);
+    expect(indiaResults.portal_links?.some((p) => p.url.includes("in.indeed.com"))).toBe(true);
+    expect(indiaResults.portal_links?.some((p) => p.url.includes("glassdoor.co.in"))).toBe(true);
   });
 });
